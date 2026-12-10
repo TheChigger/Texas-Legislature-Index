@@ -18,6 +18,7 @@ import { decodeHtmlEntities, htmlToCleanPlainText, tloBillHtmlToRedlineHtml } fr
 import { extractTexasStatuteCodes } from './statutes.ts';
 import { recomputeBillFiscalImpact } from './fiscalParser.ts';
 import { relinkAllRulesToBills } from './texasRegister.ts';
+import { syncCommitteeVideosForSession } from './committeeVideos.ts';
 import type { BillStage, Chamber } from '../types.ts';
 
 export type TloBillType =
@@ -40,6 +41,7 @@ export interface TloSyncOptions {
   includeBillText?: boolean;
   includeWitnesses?: boolean;
   includeDocuments?: boolean;
+  includeVideos?: boolean;
   skipUnchanged?: boolean;
   concurrency?: number;
 }
@@ -52,6 +54,7 @@ export interface TloSyncResult {
   amendmentsIngested: number;
   witnessesIngested: number;
   documentsIngested: number;
+  videosIngested?: number;
   linksCreated: number;
   alertsTriggered: number;
   bills: Array<{ id: string; billNumber: string; title: string; stage: string }>;
@@ -80,6 +83,7 @@ export interface TloSyncJob {
   includeBillText: boolean;
   includeWitnesses: boolean;
   includeDocuments: boolean;
+  includeVideos: boolean;
   skipUnchanged: boolean;
   concurrency: number;
   status: TloSyncJobStatus;
@@ -94,6 +98,7 @@ export interface TloSyncJob {
   amendmentsIngested: number;
   witnessesIngested: number;
   documentsIngested: number;
+  videosIngested: number;
   linksCreated: number;
   alertsTriggered: number;
   recentBills: Array<{ id: string; billNumber: string; title: string; stage: string }>;
@@ -154,11 +159,13 @@ function persistTloSyncJob(job: TloSyncJob): void {
         includeBillText: job.includeBillText,
         includeWitnesses: job.includeWitnesses,
         includeDocuments: job.includeDocuments,
+        includeVideos: job.includeVideos,
         skipUnchanged: job.skipUnchanged,
         concurrency: job.concurrency,
         amendmentsIngested: job.amendmentsIngested,
         witnessesIngested: job.witnessesIngested,
         documentsIngested: job.documentsIngested,
+        videosIngested: job.videosIngested,
         linksCreated: job.linksCreated,
         alertsTriggered: job.alertsTriggered,
         recentBills: job.recentBills.slice(0, 15),
@@ -213,6 +220,7 @@ function hydratePersistedTloJob(row: PersistedTloJobRow): TloSyncJob {
     includeBillText: details.includeBillText !== false,
     includeWitnesses: details.includeWitnesses !== false,
     includeDocuments: details.includeDocuments !== false,
+    includeVideos: details.includeVideos !== false,
     skipUnchanged: details.skipUnchanged !== false,
     concurrency: Number(details.concurrency ?? 4) || 4,
     status: row.status as TloSyncJobStatus,
@@ -227,6 +235,7 @@ function hydratePersistedTloJob(row: PersistedTloJobRow): TloSyncJob {
     amendmentsIngested: Number(details.amendmentsIngested ?? 0) || 0,
     witnessesIngested: Number(details.witnessesIngested ?? 0) || 0,
     documentsIngested: Number(details.documentsIngested ?? 0) || 0,
+    videosIngested: Number(details.videosIngested ?? 0) || 0,
     linksCreated: Number(details.linksCreated ?? 0) || 0,
     alertsTriggered: Number(details.alertsTriggered ?? 0) || 0,
     recentBills: Array.isArray(details.recentBills)
@@ -636,6 +645,7 @@ interface CoreIngestParams {
   includeBillText: boolean;
   includeWitnesses: boolean;
   includeDocuments: boolean;
+  includeVideos: boolean;
   skipUnchanged: boolean;
   concurrency: number;
   job?: InternalJobState;
@@ -650,6 +660,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
     includeBillText,
     includeWitnesses,
     includeDocuments,
+    includeVideos,
     skipUnchanged,
     concurrency,
     job,
@@ -666,6 +677,23 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
       await syncLegislatorsFromTloFtp(session, { fetchProfiles: false });
     } catch {
       // Roster report may not exist for older/special sessions; continue bill sync
+    }
+  }
+
+  let videosIngested = 0;
+  if (includeVideos && !job?.cancelRequested) {
+    try {
+      if (job) {
+        job.phase = `Syncing House & Senate committee hearing video index for ${session}…`;
+      }
+      const videoRes = await syncCommitteeVideosForSession(session, { force: true });
+      videosIngested = videoRes.totalSynced;
+      if (job) {
+        job.videosIngested = videosIngested;
+        persistTloSyncJob(job);
+      }
+    } catch (err) {
+      console.error(`Committee video sync skipped for ${session}:`, err);
     }
   }
 
@@ -909,7 +937,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
       coauthors: string[];
       sponsors: string[];
       cosponsors: string[];
-      committees: Array<{ name: string; chamber: Chamber; status: string; ayeVotes: number; nayVotes: number }>;
+      committees: Array<{ name: string; chamber: Chamber; status: string; ayeVotes: number; nayVotes: number; subcommitteeName?: string }>;
       subjects: string[];
       statuteMatches: string[];
       lastAction: string;
@@ -1162,6 +1190,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
             status: string;
             ayeVotes: number;
             nayVotes: number;
+            subcommitteeName?: string;
           }> = [];
           const comRegex = /<(house|senate)\s+([^>]+?)\/?>/gi;
           let cm: RegExpExecArray | null;
@@ -1172,8 +1201,18 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
             const status = decodeXmlEntities(attrs.match(/status="([^"]*)"/i)?.[1] ?? 'Pending');
             const ayeVotes = parseInt(attrs.match(/ayeVotes="(\d+)"/i)?.[1] ?? '0', 10);
             const nayVotes = parseInt(attrs.match(/nayVotes="(\d+)"/i)?.[1] ?? '0', 10);
+            const subcommitteeName = decodeXmlEntities(
+              attrs.match(/subcommitteeName="([^"]*)"/i)?.[1] ?? ''
+            ).trim();
             if (name) {
-              committees.push({ name, chamber: cChamber, status, ayeVotes, nayVotes });
+              committees.push({
+                name,
+                chamber: cChamber,
+                status,
+                ayeVotes,
+                nayVotes,
+                ...(subcommitteeName ? { subcommitteeName } : {}),
+              });
             }
           }
 
@@ -1481,6 +1520,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
     amendmentsIngested,
     witnessesIngested,
     documentsIngested,
+    videosIngested,
     linksCreated,
     alertsTriggered: job ? job.alertsTriggered : finalAlerts,
     bills: job ? job.recentBills : ingestedBills,
@@ -1498,6 +1538,7 @@ export async function syncFromTloFtp(options: TloSyncOptions): Promise<TloSyncRe
   const includeBillText = options.includeBillText !== false;
   const includeWitnesses = options.includeWitnesses ?? includeBillText;
   const includeDocuments = options.includeDocuments ?? includeBillText;
+  const includeVideos = options.includeVideos !== false;
   const skipUnchanged = options.skipUnchanged ?? false;
   const concurrency = Math.min(Math.max(options.concurrency ?? 4, 1), 6);
 
@@ -1509,6 +1550,7 @@ export async function syncFromTloFtp(options: TloSyncOptions): Promise<TloSyncRe
     includeBillText,
     includeWitnesses,
     includeDocuments,
+    includeVideos,
     skipUnchanged,
     concurrency,
   });
@@ -1523,6 +1565,7 @@ export interface TloSyncJobOptions {
   includeBillText?: boolean;
   includeWitnesses?: boolean;
   includeDocuments?: boolean;
+  includeVideos?: boolean;
   skipUnchanged?: boolean;
   concurrency?: number;
 }
@@ -1544,6 +1587,7 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
   const includeBillText = options.includeBillText !== false;
   const includeWitnesses = options.includeWitnesses ?? includeBillText;
   const includeDocuments = options.includeDocuments ?? includeBillText;
+  const includeVideos = options.includeVideos !== false;
   const skipUnchanged = options.skipUnchanged !== false;
   const concurrency = Math.min(Math.max(options.concurrency ?? 4, 1), 6);
 
@@ -1556,6 +1600,7 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
     includeBillText,
     includeWitnesses,
     includeDocuments,
+    includeVideos,
     skipUnchanged,
     concurrency,
     status: 'discovering',
@@ -1570,6 +1615,7 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
     amendmentsIngested: 0,
     witnessesIngested: 0,
     documentsIngested: 0,
+    videosIngested: 0,
     linksCreated: 0,
     alertsTriggered: 0,
     recentBills: [],
@@ -1595,6 +1641,7 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
     includeBillText,
     includeWitnesses,
     includeDocuments,
+    includeVideos,
     skipUnchanged,
     concurrency,
     job,

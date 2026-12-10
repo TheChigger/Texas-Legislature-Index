@@ -14,6 +14,7 @@ import {
   syncFromTloFtp,
   type TloBillType,
 } from '../tloFtp.ts';
+import { syncCommitteeVideosForSession } from '../committeeVideos.ts';
 
 export const tloRouter = Router();
 
@@ -43,6 +44,7 @@ tloRouter.post('/tlo/sync', async (req, res) => {
     includeBillText,
     includeWitnesses,
     includeDocuments,
+    includeVideos,
     skipUnchanged,
     concurrency,
   } = req.body ?? {};
@@ -58,6 +60,7 @@ tloRouter.post('/tlo/sync', async (req, res) => {
       includeBillText: includeBillText !== false,
       includeWitnesses: includeWitnesses !== undefined ? Boolean(includeWitnesses) : undefined,
       includeDocuments: includeDocuments !== undefined ? Boolean(includeDocuments) : undefined,
+      includeVideos: includeVideos !== false,
       skipUnchanged: Boolean(skipUnchanged),
       concurrency: concurrency ? Number(concurrency) : 4,
     });
@@ -79,6 +82,7 @@ tloRouter.post('/tlo/sync-session', (req, res) => {
     includeBillText,
     includeWitnesses,
     includeDocuments,
+    includeVideos,
     skipUnchanged,
     concurrency,
   } = req.body ?? {};
@@ -95,11 +99,29 @@ tloRouter.post('/tlo/sync-session', (req, res) => {
     includeBillText: includeBillText !== false,
     includeWitnesses: includeWitnesses !== undefined ? Boolean(includeWitnesses) : undefined,
     includeDocuments: includeDocuments !== undefined ? Boolean(includeDocuments) : undefined,
+    includeVideos: includeVideos !== false,
     skipUnchanged: skipUnchanged !== false,
     concurrency: concurrency ? Number(concurrency) : 4,
   });
 
   res.status(202).json({ job });
+});
+
+tloRouter.post('/tlo/sync-videos', async (req, res) => {
+  const { session, force = true } = req.body ?? {};
+  if (!session) {
+    return res.status(400).json({ error: 'session code (e.g., 90R, 89R, 88R) is required' });
+  }
+  try {
+    const result = await syncCommitteeVideosForSession(String(session), {
+      force: Boolean(force),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Committee hearing video sync failed',
+    });
+  }
 });
 
 tloRouter.get('/tlo/sync-status', (_req, res) => {

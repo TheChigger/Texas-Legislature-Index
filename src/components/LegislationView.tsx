@@ -19,6 +19,7 @@ import type {
 } from '../types.ts';
 import { OutcomeIndicator } from './OutcomeIndicator.tsx';
 import { BillTextPanel } from './legislation/BillTextPanel.tsx';
+import { formatTimestampSec } from './legislation/CommitteeHearingsPanel.tsx';
 import { RelatedBillsPanel } from './legislation/RelatedBillsPanel.tsx';
 import { TestimonyHistoryPanel } from './legislation/TestimonyHistoryPanel.tsx';
 import { csvDateStamp, downloadCsv } from '../utils/csv.ts';
@@ -93,6 +94,10 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
   const [aiBriefUpdatedAt, setAiBriefUpdatedAt] = useState<string>('');
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState('');
+
+  // Progressive committee video sync & House WebVTT caption resolution state
+  const [resolvingHearings, setResolvingHearings] = useState(false);
+  const [refreshingVideos, setRefreshingVideos] = useState(false);
   const selectedBillIdRef = useRef(selectedBillId);
   selectedBillIdRef.current = selectedBillId;
   const detailAbortRef = useRef<AbortController | null>(null);
@@ -182,6 +187,64 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
   useEffect(() => {
     loadBillDetail(selectedBillId);
   }, [selectedBillId, refreshSignal]);
+
+  // Non-blocking background sync & House WebVTT caption scan when a dossier has unindexed hearings
+  const pendingCaptionKey = (detail?.pendingCaptionScanIds ?? []).join(',');
+  useEffect(() => {
+    if (!detail) return;
+    if (!detail.needsVideoSync && !pendingCaptionKey) return;
+
+    const controller = new AbortController();
+    const targetBillId = detail.id;
+    setResolvingHearings(true);
+
+    fetch(`/api/bills/${encodeURIComponent(targetBillId)}/resolve-hearing-captions`, {
+      method: 'POST',
+      signal: controller.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data || controller.signal.aborted) return;
+        setDetail((prev) =>
+          prev && prev.id === targetBillId
+            ? {
+                ...prev,
+                hearingVideos: data.hearingVideos ?? prev.hearingVideos,
+                needsVideoSync: Boolean(data.needsVideoSync),
+                pendingCaptionScanIds: data.pendingCaptionScanIds ?? [],
+              }
+            : prev
+        );
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setResolvingHearings(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+      setResolvingHearings(false);
+    };
+  }, [detail?.id, detail?.needsVideoSync, pendingCaptionKey]);
+
+  const handleRefreshSessionVideos = async () => {
+    if (!detail || refreshingVideos) return;
+    setRefreshingVideos(true);
+    try {
+      await fetch('/api/tlo/sync-videos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: detail.session, force: true }),
+      });
+      loadBillDetail(detail.id);
+    } catch {
+      // ignore refresh error
+    } finally {
+      setRefreshingVideos(false);
+    }
+  };
 
   const handleDeleteLink = async (linkId: string) => {
     await fetch(`/api/links/${encodeURIComponent(linkId)}`, { method: 'DELETE' });
@@ -334,6 +397,37 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
         w.committeeName,
         w.testified ? 'Testified' : 'Registered',
       ]),
+      ...(detail.hearingVideos ?? []).flatMap((h) =>
+        h.recordings.length > 0
+          ? h.recordings.map((rec) => [
+              'Committee Hearing Video',
+              h.actionDate,
+              `${rec.chamber} ${rec.isAudioOnly ? 'Audio' : 'Video'}`,
+              [
+                rec.partLabel || rec.startTime || 'Archived Recording',
+                rec.duration,
+                rec.captionMatched && rec.firstTimestampSec !== null
+                  ? `Mentioned ~${formatTimestampSec(rec.firstTimestampSec)}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' · '),
+              `${rec.chamber} ${rec.committeeName}`,
+              rec.videoUrl,
+            ])
+          : h.fallbackArchiveUrl
+            ? [
+                [
+                  'Committee Hearing Video',
+                  h.actionDate,
+                  `${h.chamber} Archive`,
+                  h.actionDescription,
+                  `${h.chamber} ${h.committeeName}`,
+                  h.fallbackArchiveUrl,
+                ],
+              ]
+            : []
+      ),
     ];
 
     downloadCsv(
@@ -1075,6 +1169,9 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
                 {dossierTab === 'text' && (
                   <BillTextPanel
                     detail={detail}
+                    resolvingHearings={resolvingHearings}
+                    refreshingVideos={refreshingVideos}
+                    onRefreshSessionVideos={handleRefreshSessionVideos}
                     onRefreshDetail={() => loadBillDetail(detail.id)}
                     onDataMutated={onDataMutated}
                   />
@@ -1089,7 +1186,14 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
                   />
                 )}
 
-                {dossierTab === 'history' && <TestimonyHistoryPanel detail={detail} />}
+                {dossierTab === 'history' && (
+                  <TestimonyHistoryPanel
+                    detail={detail}
+                    resolvingHearings={resolvingHearings}
+                    refreshingVideos={refreshingVideos}
+                    onRefreshSessionVideos={handleRefreshSessionVideos}
+                  />
+                )}
               </div>
             </div>
           )}

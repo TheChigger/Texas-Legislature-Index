@@ -14,6 +14,7 @@ import {
 } from '../db.ts';
 import { computeLineDiff } from '../diff.ts';
 import { fetchAndStoreBillRedlineHtml } from '../tloFtp.ts';
+import { resolveAndScanBillHearings, resolveBillHearingVideos } from '../committeeVideos.ts';
 import { getLocalLlmConfig, stripReasoningTags } from '../researchAgent.ts';
 import { backfillAllBillFiscalImpacts, formatFiscalDollars } from '../fiscalParser.ts';
 import type {
@@ -397,6 +398,8 @@ billsRouter.get('/bills/:id', (req, res) => {
     )
     .all(row.id) as BillRelatedRule[];
 
+  const { hearingVideos, needsVideoSync, pendingCaptionScanIds } = resolveBillHearingVideos(row.id);
+
   res.json({
     ...bill,
     fullText: safeStr(row.full_text),
@@ -414,10 +417,34 @@ billsRouter.get('/bills/:id', (req, res) => {
     publicSentiment,
     documents,
     relatedRules,
+    hearingVideos,
+    needsVideoSync,
+    pendingCaptionScanIds,
     aiBrief: savedBrief?.brief || '',
     aiBriefModel: savedBrief?.model || '',
     aiBriefUpdatedAt: savedBrief?.updatedAt || '',
   });
+});
+
+billsRouter.post('/bills/:id/resolve-hearing-captions', async (req, res) => {
+  const row = db.prepare(`SELECT id FROM bills WHERE id = ?`).get(req.params.id) as { id: string } | undefined;
+  if (!row) return res.status(404).json({ error: 'Bill not found' });
+
+  try {
+    const result = await resolveAndScanBillHearings(row.id);
+    const updated = resolveBillHearingVideos(row.id);
+    res.json({
+      hearingVideos: updated.hearingVideos,
+      needsVideoSync: updated.needsVideoSync,
+      pendingCaptionScanIds: updated.pendingCaptionScanIds,
+      syncedVideos: result.syncedVideos,
+      scannedVideoIds: result.scannedVideoIds,
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to resolve committee hearing videos',
+    });
+  }
 });
 
 billsRouter.post('/bills/:id/fetch-redline', async (req, res) => {

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Download, Plus, RefreshCw } from 'lucide-react';
 import type { BillDetail } from '../../types.ts';
 import { RedlineDiffPane } from '../RedlineDiffPane.tsx';
+import { CommitteeHearingsPanel } from './CommitteeHearingsPanel.tsx';
 
 function formatFiscalDollars(amount: number | null | undefined): string {
   if (amount === null || amount === undefined || !Number.isFinite(amount)) return '—';
@@ -37,12 +38,18 @@ function renderPlainTextWithBrackets(text: string): React.ReactNode {
 
 interface BillTextPanelProps {
   detail: BillDetail;
+  resolvingHearings?: boolean;
+  refreshingVideos?: boolean;
+  onRefreshSessionVideos?: () => void;
   onRefreshDetail: () => void;
   onDataMutated: () => void;
 }
 
 export const BillTextPanel: React.FC<BillTextPanelProps> = ({
   detail,
+  resolvingHearings = false,
+  refreshingVideos = false,
+  onRefreshSessionVideos,
   onRefreshDetail,
   onDataMutated,
 }) => {
@@ -453,6 +460,18 @@ export const BillTextPanel: React.FC<BillTextPanelProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* Committee Hearings & Archived Video Recordings */}
+      {((detail.hearingVideos && detail.hearingVideos.length > 0) || resolvingHearings) && (
+        <div className="border-t border-[#DFD9CE] pt-4">
+          <CommitteeHearingsPanel
+            detail={detail}
+            resolvingHearings={resolvingHearings}
+            refreshingVideos={refreshingVideos}
+            onRefreshSessionVideos={onRefreshSessionVideos}
+          />
         </div>
       )}
 

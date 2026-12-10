@@ -572,6 +572,53 @@ export function initSchema(): void {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_saved_searches_scope ON saved_searches(scope, created_at DESC);
+
+    -- Archived Texas House & Senate committee hearing recordings + cached bill-mention timestamps
+    CREATE TABLE IF NOT EXISTS committee_videos (
+      id TEXT PRIMARY KEY,
+      session TEXT NOT NULL DEFAULT '',
+      legislature_num INTEGER NOT NULL,
+      chamber TEXT NOT NULL,
+      committee_name TEXT NOT NULL,
+      normalized_committee TEXT NOT NULL,
+      hearing_date TEXT NOT NULL,
+      start_time TEXT NOT NULL DEFAULT '',
+      part_label TEXT NOT NULL DEFAULT '',
+      duration TEXT NOT NULL DEFAULT '',
+      room TEXT NOT NULL DEFAULT '',
+      is_audio_only INTEGER NOT NULL DEFAULT 0,
+      has_captions INTEGER NOT NULL DEFAULT 0,
+      captions_source TEXT,
+      video_url TEXT NOT NULL,
+      stream_url TEXT NOT NULL DEFAULT '',
+      captions_indexed_at TEXT,
+      synced_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_committee_videos_lookup
+      ON committee_videos(chamber, hearing_date, normalized_committee);
+    CREATE INDEX IF NOT EXISTS idx_committee_videos_leg
+      ON committee_videos(legislature_num, chamber, session);
+
+    CREATE TABLE IF NOT EXISTS committee_video_mentions (
+      video_id TEXT NOT NULL REFERENCES committee_videos(id) ON DELETE CASCADE,
+      bill_number TEXT NOT NULL,
+      first_timestamp_sec INTEGER NOT NULL DEFAULT 0,
+      mention_count INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (video_id, bill_number)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_video_mentions_bill
+      ON committee_video_mentions(bill_number);
+
+    CREATE TABLE IF NOT EXISTS video_sync_state (
+      sync_key TEXT PRIMARY KEY,
+      legislature_num INTEGER NOT NULL,
+      session TEXT NOT NULL DEFAULT '',
+      chamber TEXT NOT NULL,
+      video_count INTEGER NOT NULL DEFAULT 0,
+      synced_at TEXT NOT NULL
+    );
   `);
 
   // Mark any previously interrupted in-flight TLO jobs cleanly on startup

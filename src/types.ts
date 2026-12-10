@@ -70,6 +70,7 @@ export interface BillSummary {
     status: string;
     ayeVotes: number;
     nayVotes: number;
+    subcommitteeName?: string;
   }>;
   subjects: string[];
   lastAction: string;
@@ -213,6 +214,41 @@ export interface BillRelatedRule {
   sourceUrl: string;
 }
 
+export type CaptionsSource = 'house_vtt' | 'generated_stt' | null;
+
+export interface CommitteeVideoRecording {
+  id: string;
+  chamber: Chamber;
+  committeeName: string;
+  hearingDate: string;
+  startTime: string;
+  partLabel: string;
+  duration: string;
+  room: string;
+  isAudioOnly: boolean;
+  hasCaptions: boolean;
+  captionsSource: CaptionsSource;
+  captionsIndexed: boolean;
+  videoUrl: string;
+  streamUrl: string;
+  captionMatched: boolean;
+  firstTimestampSec: number | null;
+  mentionCount: number;
+}
+
+export interface BillHearingMatch {
+  actionId: string;
+  actionDate: string;
+  actionNumber: string;
+  actionDescription: string;
+  chamber: Chamber;
+  committeeName: string;
+  isFormalMeeting: boolean;
+  captionFiltered: boolean;
+  recordings: CommitteeVideoRecording[];
+  fallbackArchiveUrl?: string;
+}
+
 export interface BillDetail extends BillSummary {
   fullText: string;
   fullTextHtml?: string;
@@ -225,6 +261,9 @@ export interface BillDetail extends BillSummary {
   publicSentiment: PublicSentimentSummary;
   documents?: BillDocument[];
   relatedRules?: BillRelatedRule[];
+  hearingVideos?: BillHearingMatch[];
+  needsVideoSync?: boolean;
+  pendingCaptionScanIds?: string[];
   platformAlignment?: BillPlatformAlignment | null;
   aiBrief?: string;
   aiBriefModel?: string;

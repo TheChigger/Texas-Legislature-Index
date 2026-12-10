@@ -1,12 +1,25 @@
 import React, { useState } from 'react';
-import type { BillDetail } from '../../types.ts';
+import { ArrowUpRight, RefreshCw } from 'lucide-react';
+import type { BillDetail, BillHearingMatch } from '../../types.ts';
+import { CommitteeHearingsPanel, RecordingLinkPill } from './CommitteeHearingsPanel.tsx';
 
 interface TestimonyHistoryPanelProps {
   detail: BillDetail;
+  resolvingHearings?: boolean;
+  refreshingVideos?: boolean;
+  onRefreshSessionVideos?: () => void;
 }
 
-export const TestimonyHistoryPanel: React.FC<TestimonyHistoryPanelProps> = ({ detail }) => {
+export const TestimonyHistoryPanel: React.FC<TestimonyHistoryPanelProps> = ({
+  detail,
+  resolvingHearings = false,
+  refreshingVideos = false,
+  onRefreshSessionVideos,
+}) => {
   const [witnessPosFilter, setWitnessPosFilter] = useState<'ALL' | 'For' | 'Against' | 'On'>('ALL');
+  const hearingMatchByActionId = new Map<string, BillHearingMatch>(
+    (detail.hearingVideos ?? []).map((h) => [h.actionId, h])
+  );
 
   return (
     <div className="space-y-6">
@@ -37,6 +50,14 @@ export const TestimonyHistoryPanel: React.FC<TestimonyHistoryPanelProps> = ({ de
           </div>
         </div>
       </div>
+
+      {/* Committee Hearings & Archived Recordings */}
+      <CommitteeHearingsPanel
+        detail={detail}
+        resolvingHearings={resolvingHearings}
+        refreshingVideos={refreshingVideos}
+        onRefreshSessionVideos={onRefreshSessionVideos}
+      />
 
       {/* TLO Committee Witness Registrations */}
       <div>
@@ -114,24 +135,65 @@ export const TestimonyHistoryPanel: React.FC<TestimonyHistoryPanelProps> = ({ de
 
       {/* Chronological Action History */}
       <div className="border-t border-[#DFD9CE] pt-4">
-        <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E] mb-2">
-          Chronological Action History ({detail.actions.length})
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
+            Chronological Action History ({detail.actions.length})
+          </h3>
+          {resolvingHearings && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#9A3412]">
+              <RefreshCw className="w-3 h-3 animate-spin" />
+              {detail.needsVideoSync ? 'Syncing archive…' : 'Scanning captions…'}
+            </span>
+          )}
+        </div>
         <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE] max-h-80 overflow-y-auto">
           {detail.actions.length === 0 ? (
             <div className="p-4 text-xs text-[#78716C]">No action history logged.</div>
           ) : (
-            detail.actions.map((act) => (
-              <div key={act.id} className="p-3 flex items-start gap-4 text-xs bg-[#FFFFFF]">
-                <span className="font-mono text-[#57534E] tabular-nums w-24 shrink-0">
-                  {act.actionDate}
-                </span>
-                <span className="font-mono text-[#78716C] w-14 shrink-0">
-                  {act.actionNumber || '—'}
-                </span>
-                <span className="text-[#181715]">{act.description}</span>
-              </div>
-            ))
+            detail.actions.map((act) => {
+              const hearingMatch = hearingMatchByActionId.get(act.id);
+              return (
+                <div key={act.id} className="p-3 flex items-start gap-4 text-xs bg-[#FFFFFF]">
+                  <span className="font-mono text-[#57534E] tabular-nums w-24 shrink-0">
+                    {act.actionDate}
+                  </span>
+                  <span className="font-mono text-[#78716C] w-14 shrink-0">
+                    {act.actionNumber || '—'}
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="text-[#181715]">{act.description}</div>
+                    {hearingMatch && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {hearingMatch.recordings.length > 0 ? (
+                          <>
+                            {hearingMatch.recordings.map((rec) => (
+                              <RecordingLinkPill key={rec.id} rec={rec} />
+                            ))}
+                            {hearingMatch.captionFiltered && (
+                              <span className="text-[10px] font-mono text-[#14532D]">
+                                (caption-filtered)
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          hearingMatch.fallbackArchiveUrl && (
+                            <a
+                              href={hearingMatch.fallbackArchiveUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-mono text-[#78716C] hover:text-[#181715] hover:underline"
+                            >
+                              Browse {hearingMatch.chamber} video archive
+                              <ArrowUpRight className="w-3 h-3" />
+                            </a>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })
           )}
         </div>
       </div>

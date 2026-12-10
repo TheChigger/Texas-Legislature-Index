@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, Download, RefreshCw, CheckCircle2, AlertCircle, Square, FileCode2 } from 'lucide-react';
+import { X, Download, RefreshCw, CheckCircle2, AlertCircle, Square, FileCode2, Video } from 'lucide-react';
 import type {
   RedlineBackfillJob,
   RedlineHtmlCoverage,
@@ -33,10 +33,13 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
   const [includeBillText, setIncludeBillText] = useState(true);
   const [includeWitnesses, setIncludeWitnesses] = useState(true);
   const [includeDocuments, setIncludeDocuments] = useState(true);
+  const [includeVideos, setIncludeVideos] = useState(true);
   const [skipUnchanged, setSkipUnchanged] = useState(true);
 
   const [activeJob, setActiveJob] = useState<TloSyncJob | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [syncingVideosOnly, setSyncingVideosOnly] = useState(false);
+  const [videoSyncSummary, setVideoSyncSummary] = useState('');
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
 
@@ -207,6 +210,7 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
           includeBillText,
           includeWitnesses,
           includeDocuments,
+          includeVideos,
           skipUnchanged,
           concurrency,
         }),
@@ -220,6 +224,31 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
       setError(err instanceof Error ? err.message : 'Sync launch failed');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSyncVideosOnly = async () => {
+    setSyncingVideosOnly(true);
+    setError('');
+    setVideoSyncSummary('');
+    try {
+      const res = await fetch('/api/tlo/sync-videos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: selectedSession, force: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Committee video sync failed');
+      }
+      setVideoSyncSummary(
+        `Synced ${Number(data.totalSynced ?? 0).toLocaleString()} committee recordings for ${selectedSession} (House: ${Number(data.houseSynced ?? 0).toLocaleString()}, Senate: ${Number(data.senateSynced ?? 0).toLocaleString()}).`
+      );
+      onSyncComplete();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Committee video sync failed');
+    } finally {
+      setSyncingVideosOnly(false);
     }
   };
 
@@ -745,6 +774,19 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
                 <input
                   type="checkbox"
                   disabled={isJobRunning}
+                  checked={includeVideos}
+                  onChange={(e) => setIncludeVideos(e.target.checked)}
+                  className="w-4 h-4 accent-[#9A3412] mt-0.5 shrink-0"
+                />
+                <span>
+                  Sync House &amp; Senate committee hearing video index (for bill dossier links)
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 text-xs text-[#181715] cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={isJobRunning}
                   checked={skipUnchanged}
                   onChange={(e) => setSkipUnchanged(e.target.checked)}
                   className="w-4 h-4 accent-[#9A3412] mt-0.5 shrink-0"
@@ -771,6 +813,13 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
               </select>
             </div>
           </div>
+
+          {videoSyncSummary && (
+            <div className="p-3 border border-[#14532D]/30 bg-[#DCFCE7]/35 text-xs text-[#14532D] flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{videoSyncSummary}</span>
+            </div>
+          )}
 
           {error && (
             <div className="p-3 border border-[#991B1B]/40 bg-[#FEE2E2]/50 text-xs text-[#991B1B]">
@@ -826,7 +875,7 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-4 sm:grid-cols-7 gap-2 text-[11px] font-mono tabular-nums text-[#57534E]">
+              <div className="grid grid-cols-4 sm:grid-cols-8 gap-2 text-[11px] font-mono tabular-nums text-[#57534E]">
                 <div>
                   <span className="block text-[10px] uppercase">Synced</span>
                   <span className="text-[#181715] font-semibold">
@@ -855,6 +904,12 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
                   <span className="block text-[10px] uppercase">Witnesses</span>
                   <span className="text-[#181715] font-semibold">
                     {activeJob.witnessesIngested.toLocaleString()}
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-[10px] uppercase">Videos</span>
+                  <span className="text-[#181715] font-semibold">
+                    {(activeJob.videosIngested ?? 0).toLocaleString()}
                   </span>
                 </div>
                 <div>
@@ -887,7 +942,18 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
             <span className="text-xs text-[#78716C]">
               Bucket-cached FTP pool. Runs in background if you close this window.
             </span>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {!isJobRunning && (
+                <button
+                  type="button"
+                  disabled={syncingVideosOnly || loadingSessions}
+                  onClick={handleSyncVideosOnly}
+                  className="px-3 py-2 text-xs font-medium text-[#1E3A5F] bg-[#FFFFFF] border border-[#C5BDB0] rounded hover:border-[#1E3A5F] disabled:opacity-60 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  {syncingVideosOnly ? 'Syncing Videos…' : 'Sync Hearing Videos'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}
