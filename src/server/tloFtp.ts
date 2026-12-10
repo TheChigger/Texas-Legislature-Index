@@ -1620,9 +1620,49 @@ export async function syncLegislatorsFromTloFtp(
   };
 }
 
+const VERSION_SORT_ORDER: Record<string, number> = { I: 1, H: 2, E: 3, S: 4, F: 5 };
+
+async function fetchTloBillHtmlViaHttps(
+  session: string,
+  paddedBill: string,
+  versionCode: string
+): Promise<string | null> {
+  const url = `https://capitol.texas.gov/tlodocs/${encodeURIComponent(session)}/billtext/html/${paddedBill}${versionCode}.htm`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'TexasCapitolLedger/1.0 (+local legislative archive)',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (res.status === 404) {
+        return null;
+      }
+      if (!res.ok) {
+        if (attempt === 0 && (res.status === 429 || res.status >= 500)) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return await res.text();
+    } catch (err) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      throw err;
+    }
+  }
+  return null;
+}
+
 /**
  * Fetches official TLO HTML bill text versions for a single bill on demand,
  * preserving <u> (proposed additions) and <s> (proposed deletions) in full_text_html.
+ * Tries TLO HTTPS first (~150ms), falling back to TLO FTP if needed.
  */
 export async function fetchAndStoreBillRedlineHtml(billId: string): Promise<{
   fullTextHtml: string;
@@ -1645,46 +1685,79 @@ export async function fetchAndStoreBillRedlineHtml(billId: string): Promise<{
   };
   const billType = billTypeMap[meta.prefix];
   if (!billType) {
-    throw new Error(`Unsupported bill prefix "${meta.prefix}" for TLO FTP billtext lookup`);
+    throw new Error(`Unsupported bill prefix "${meta.prefix}" for TLO billtext lookup`);
   }
 
-  const dirPath = `/bills/${bill.session}/billtext/html/${billType}/${meta.bucket}`;
-  const orderMap: Record<string, number> = { I: 1, H: 2, E: 3, S: 4, F: 5 };
-  const clientRef = { current: new ftp.Client(15000) };
+  const existingVersions = (
+    db
+      .prepare(
+        `SELECT DISTINCT version_code AS versionCode FROM amendments WHERE bill_id = ? AND version_code IS NOT NULL AND version_code != ''`
+      )
+      .all(bill.id) as Array<{ versionCode: string }>
+  )
+    .map((r) => r.versionCode.toUpperCase())
+    .sort((a, b) => (VERSION_SORT_ORDER[a] ?? 2) - (VERSION_SORT_ORDER[b] ?? 2));
 
+  const targetVersions = existingVersions.length > 0 ? existingVersions : ['I', 'H', 'E', 'S', 'F'];
   const downloaded: Array<{ versionCode: string; html: string; plain: string; sortOrder: number }> = [];
-  try {
-    await clientRef.current.access({ host: 'ftp.legis.state.tx.us' });
-    const files = await withFtpRetry(clientRef, (c) => c.list(dirPath));
-    const matching = files
-      .map((f) => f.name)
-      .filter((name) => name.toUpperCase().startsWith(meta.padded) && name.toLowerCase().endsWith('.htm'))
-      .sort((a, b) => a.localeCompare(b));
 
-    for (const fileName of matching) {
-      const vMatch = fileName.match(/([IHESF])\.htm$/i);
-      const vCode = vMatch ? vMatch[1].toUpperCase() : 'I';
-      try {
-        const rawHtml = await withFtpRetry(clientRef, (c) => downloadString(c, `${dirPath}/${fileName}`));
-        const redlineHtml = tloBillHtmlToRedlineHtml(rawHtml);
-        const plain = htmlToPlainText(rawHtml);
-        if (redlineHtml) {
-          downloaded.push({
-            versionCode: vCode,
-            html: redlineHtml,
-            plain,
-            sortOrder: orderMap[vCode] ?? 2,
-          });
-        }
-      } catch {
-        // Skip unreadable version file
-      }
-    }
-  } finally {
+  // Fast path: fetch directly from official TLO HTTPS mirror
+  for (const vCode of targetVersions) {
     try {
-      clientRef.current.close();
+      const rawHtml = await fetchTloBillHtmlViaHttps(bill.session, meta.padded, vCode);
+      if (!rawHtml) continue;
+      const redlineHtml = tloBillHtmlToRedlineHtml(rawHtml);
+      if (redlineHtml) {
+        downloaded.push({
+          versionCode: vCode,
+          html: redlineHtml,
+          plain: htmlToPlainText(rawHtml),
+          sortOrder: VERSION_SORT_ORDER[vCode] ?? 2,
+        });
+      }
     } catch {
-      // ignore
+      // Continue and fall back to FTP if HTTPS fails
+    }
+  }
+
+  // Fallback: TLO FTP directory listing if HTTPS returned nothing
+  if (downloaded.length === 0) {
+    const dirPath = `/bills/${bill.session}/billtext/html/${billType}/${meta.bucket}`;
+    const clientRef = { current: new ftp.Client(15000) };
+
+    try {
+      await clientRef.current.access({ host: 'ftp.legis.state.tx.us' });
+      const files = await withFtpRetry(clientRef, (c) => c.list(dirPath));
+      const matching = files
+        .map((f) => f.name)
+        .filter((name) => name.toUpperCase().startsWith(meta.padded) && name.toLowerCase().endsWith('.htm'))
+        .sort((a, b) => a.localeCompare(b));
+
+      for (const fileName of matching) {
+        const vMatch = fileName.match(/([IHESF])\.htm$/i);
+        const vCode = vMatch ? vMatch[1].toUpperCase() : 'I';
+        try {
+          const rawHtml = await withFtpRetry(clientRef, (c) => downloadString(c, `${dirPath}/${fileName}`));
+          const redlineHtml = tloBillHtmlToRedlineHtml(rawHtml);
+          const plain = htmlToPlainText(rawHtml);
+          if (redlineHtml) {
+            downloaded.push({
+              versionCode: vCode,
+              html: redlineHtml,
+              plain,
+              sortOrder: VERSION_SORT_ORDER[vCode] ?? 2,
+            });
+          }
+        } catch {
+          // Skip unreadable version file
+        }
+      }
+    } finally {
+      try {
+        clientRef.current.close();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -1704,10 +1777,358 @@ export async function fetchAndStoreBillRedlineHtml(billId: string): Promise<{
     }
   });
   tx();
+  bumpDbMutationVersion();
 
   return {
     fullTextHtml: latest.html,
     versionsUpdated: downloaded.length,
   };
+}
+
+export interface RedlineSessionCoverage {
+  session: string;
+  totalBills: number;
+  withHtml: number;
+  missingHtml: number;
+  versionsTotal: number;
+  versionsWithHtml: number;
+}
+
+export interface RedlineHtmlCoverage {
+  totalBills: number;
+  withHtml: number;
+  missingHtml: number;
+  versionsTotal: number;
+  versionsWithHtml: number;
+  bySession: RedlineSessionCoverage[];
+}
+
+export function getRedlineHtmlCoverage(): RedlineHtmlCoverage {
+  const billRows = db
+    .prepare(
+      `SELECT
+        session,
+        COUNT(*) AS totalBills,
+        SUM(CASE WHEN full_text_html IS NOT NULL AND full_text_html != '' THEN 1 ELSE 0 END) AS withHtml
+      FROM bills
+      GROUP BY session
+      ORDER BY session DESC`
+    )
+    .all() as Array<{ session: string; totalBills: number; withHtml: number }>;
+
+  const amendRows = db
+    .prepare(
+      `SELECT
+        b.session AS session,
+        COUNT(*) AS versionsTotal,
+        SUM(CASE WHEN a.full_text_html IS NOT NULL AND a.full_text_html != '' THEN 1 ELSE 0 END) AS versionsWithHtml
+      FROM amendments a
+      JOIN bills b ON b.id = a.bill_id
+      GROUP BY b.session`
+    )
+    .all() as Array<{ session: string; versionsTotal: number; versionsWithHtml: number }>;
+
+  const amendMap = new Map(amendRows.map((r) => [r.session, r]));
+  let totalBills = 0;
+  let withHtml = 0;
+  let versionsTotal = 0;
+  let versionsWithHtml = 0;
+
+  const bySession: RedlineSessionCoverage[] = billRows.map((r) => {
+    const am = amendMap.get(r.session);
+    const vTot = am?.versionsTotal ?? 0;
+    const vHtml = am?.versionsWithHtml ?? 0;
+    totalBills += r.totalBills;
+    withHtml += r.withHtml;
+    versionsTotal += vTot;
+    versionsWithHtml += vHtml;
+    return {
+      session: r.session,
+      totalBills: r.totalBills,
+      withHtml: r.withHtml,
+      missingHtml: Math.max(0, r.totalBills - r.withHtml),
+      versionsTotal: vTot,
+      versionsWithHtml: vHtml,
+    };
+  });
+
+  return {
+    totalBills,
+    withHtml,
+    missingHtml: Math.max(0, totalBills - withHtml),
+    versionsTotal,
+    versionsWithHtml,
+    bySession,
+  };
+}
+
+export interface RedlineBackfillOptions {
+  session?: string;
+  includeAllVersions?: boolean;
+  concurrency?: number;
+}
+
+export interface RedlineBackfillJob {
+  id: string;
+  session: string;
+  includeAllVersions: boolean;
+  concurrency: number;
+  status: 'running' | 'completed' | 'cancelled' | 'error';
+  phase: string;
+  startedAt: string;
+  finishedAt: string | null;
+  totalBills: number;
+  processedBills: number;
+  updatedBills: number;
+  versionsUpdated: number;
+  notFoundBills: number;
+  failedBills: number;
+  recentBills: Array<{ id: string; session: string; billNumber: string; versions: number }>;
+  error: string | null;
+}
+
+interface InternalRedlineBackfillJob extends RedlineBackfillJob {
+  cancelRequested: boolean;
+}
+
+let currentRedlineJob: InternalRedlineBackfillJob | null = null;
+
+function serializeRedlineJob(job: InternalRedlineBackfillJob): RedlineBackfillJob {
+  const { cancelRequested: _ignored, ...pub } = job;
+  return { ...pub, recentBills: [...job.recentBills] };
+}
+
+export function getRedlineBackfillJob(): RedlineBackfillJob | null {
+  return currentRedlineJob ? serializeRedlineJob(currentRedlineJob) : null;
+}
+
+export function cancelRedlineHtmlBackfill(): RedlineBackfillJob | null {
+  if (!currentRedlineJob) return null;
+  if (currentRedlineJob.status === 'running') {
+    currentRedlineJob.cancelRequested = true;
+    currentRedlineJob.phase = 'Cancelling after in-flight downloads finish…';
+  }
+  return serializeRedlineJob(currentRedlineJob);
+}
+
+/**
+ * Resumable background backfill that downloads official TLO redline HTML
+ * (preserving <u> additions and <s> deletions) for bills missing full_text_html.
+ */
+export function startRedlineHtmlBackfill(options: RedlineBackfillOptions = {}): RedlineBackfillJob {
+  if (currentRedlineJob && currentRedlineJob.status === 'running') {
+    return serializeRedlineJob(currentRedlineJob);
+  }
+
+  const rawSession = (options.session ?? '90R').trim();
+  const sessionScope = rawSession === '' || rawSession.toUpperCase() === 'ALL' ? 'ALL' : rawSession;
+  const includeAllVersions = options.includeAllVersions !== false;
+  const concurrency = Math.min(Math.max(Math.round(options.concurrency ?? 8), 1), 12);
+
+  const sessionFilterSql = sessionScope === 'ALL' ? '' : 'AND b.session = ?';
+  const sessionParams = sessionScope === 'ALL' ? [] : [sessionScope];
+
+  const missingClause = includeAllVersions
+    ? `(
+        b.full_text_html IS NULL OR b.full_text_html = ''
+        OR EXISTS (
+          SELECT 1 FROM amendments a
+          WHERE a.bill_id = b.id AND (a.full_text_html IS NULL OR a.full_text_html = '')
+        )
+      )`
+    : `(b.full_text_html IS NULL OR b.full_text_html = '')`;
+
+  const targets = db
+    .prepare(
+      `SELECT b.id, b.session, b.bill_number AS billNumber
+       FROM bills b
+       WHERE ${missingClause}
+       ${sessionFilterSql}
+       ORDER BY b.session DESC, b.id ASC`
+    )
+    .all(...sessionParams) as Array<{ id: string; session: string; billNumber: string }>;
+
+  const id = `redline-${sessionScope}-${Date.now()}`;
+  const job: InternalRedlineBackfillJob = {
+    id,
+    session: sessionScope,
+    includeAllVersions,
+    concurrency,
+    status: targets.length === 0 ? 'completed' : 'running',
+    phase:
+      targets.length === 0
+        ? `All bills in ${sessionScope === 'ALL' ? 'archive' : sessionScope} already have redline HTML.`
+        : `Backfilling redline HTML for ${targets.length.toLocaleString()} bills (${sessionScope})…`,
+    startedAt: new Date().toISOString(),
+    finishedAt: targets.length === 0 ? new Date().toISOString() : null,
+    totalBills: targets.length,
+    processedBills: 0,
+    updatedBills: 0,
+    versionsUpdated: 0,
+    notFoundBills: 0,
+    failedBills: 0,
+    recentBills: [],
+    error: null,
+    cancelRequested: false,
+  };
+
+  currentRedlineJob = job;
+  if (targets.length === 0) {
+    return serializeRedlineJob(job);
+  }
+
+  // Load version codes per bill in one query so we know exact version files (I/H/E/S/F) without FTP LIST
+  const amendSql =
+    sessionScope === 'ALL'
+      ? `SELECT a.bill_id AS billId, a.version_code AS versionCode,
+                CASE WHEN a.full_text_html IS NOT NULL AND a.full_text_html != '' THEN 1 ELSE 0 END AS hasHtml
+         FROM amendments a
+         WHERE a.version_code IS NOT NULL AND a.version_code != ''`
+      : `SELECT a.bill_id AS billId, a.version_code AS versionCode,
+                CASE WHEN a.full_text_html IS NOT NULL AND a.full_text_html != '' THEN 1 ELSE 0 END AS hasHtml
+         FROM amendments a
+         JOIN bills b ON b.id = a.bill_id
+         WHERE b.session = ? AND a.version_code IS NOT NULL AND a.version_code != ''`;
+
+  const amendRows = db.prepare(amendSql).all(...sessionParams) as Array<{
+    billId: string;
+    versionCode: string;
+    hasHtml: number;
+  }>;
+
+  const versionsByBill = new Map<string, Array<{ code: string; hasHtml: boolean }>>();
+  for (const r of amendRows) {
+    const list = versionsByBill.get(r.billId) ?? [];
+    list.push({ code: r.versionCode.toUpperCase(), hasHtml: r.hasHtml === 1 });
+    versionsByBill.set(r.billId, list);
+  }
+
+  const updBillStmt = db.prepare(`UPDATE bills SET full_text_html = ? WHERE id = ?`);
+  const updAmendStmt = db.prepare(
+    `UPDATE amendments SET full_text_html = ? WHERE bill_id = ? AND version_code = ?`
+  );
+  const billHasHtmlStmt = db.prepare(
+    `SELECT CASE WHEN full_text_html IS NOT NULL AND full_text_html != '' THEN 1 ELSE 0 END AS hasHtml FROM bills WHERE id = ?`
+  );
+
+  const commitBillHtml = db.transaction(
+    (
+      billId: string,
+      latestHtml: string | null,
+      versions: Array<{ versionCode: string; html: string }>
+    ) => {
+      if (latestHtml) {
+        updBillStmt.run(latestHtml, billId);
+      }
+      for (const v of versions) {
+        updAmendStmt.run(v.html, billId, v.versionCode);
+      }
+    }
+  );
+
+  void (async () => {
+    let cursor = 0;
+
+    const worker = async () => {
+      while (!job.cancelRequested) {
+        const idx = cursor++;
+        if (idx >= targets.length) break;
+
+        const target = targets[idx];
+        const meta = parseBillNumberMeta(target.billNumber);
+        const billVersions = (versionsByBill.get(target.id) ?? []).sort(
+          (a, b) => (VERSION_SORT_ORDER[a.code] ?? 2) - (VERSION_SORT_ORDER[b.code] ?? 2)
+        );
+
+        const billRowHasHtml =
+          ((billHasHtmlStmt.get(target.id) as { hasHtml: number } | undefined)?.hasHtml ?? 0) === 1;
+
+        let codesToFetch: string[];
+        if (billVersions.length === 0) {
+          codesToFetch = ['I'];
+        } else if (includeAllVersions) {
+          codesToFetch = billVersions
+            .filter((v, i) => !v.hasHtml || (!billRowHasHtml && i === billVersions.length - 1))
+            .map((v) => v.code);
+          if (codesToFetch.length === 0) {
+            codesToFetch = [billVersions[billVersions.length - 1].code];
+          }
+        } else {
+          codesToFetch = [billVersions[billVersions.length - 1].code];
+        }
+
+        const latestExpectedCode =
+          billVersions.length > 0 ? billVersions[billVersions.length - 1].code : 'I';
+
+        const downloaded: Array<{ versionCode: string; html: string; sortOrder: number }> = [];
+        let hadNetworkError = false;
+
+        for (const vCode of codesToFetch) {
+          if (job.cancelRequested) break;
+          try {
+            const rawHtml = await fetchTloBillHtmlViaHttps(target.session, meta.padded, vCode);
+            if (!rawHtml) continue;
+            const redlineHtml = tloBillHtmlToRedlineHtml(rawHtml);
+            if (redlineHtml) {
+              downloaded.push({
+                versionCode: vCode,
+                html: redlineHtml,
+                sortOrder: VERSION_SORT_ORDER[vCode] ?? 2,
+              });
+            }
+          } catch {
+            hadNetworkError = true;
+          }
+        }
+
+        if (job.cancelRequested) break;
+
+        if (downloaded.length > 0 && db.open) {
+          downloaded.sort((a, b) => a.sortOrder - b.sortOrder);
+          const latestMatch = downloaded.find((d) => d.versionCode === latestExpectedCode);
+          const latestHtml =
+            latestMatch?.html ?? (!billRowHasHtml ? downloaded[downloaded.length - 1].html : null);
+
+          commitBillHtml(target.id, latestHtml, downloaded);
+          job.updatedBills += 1;
+          job.versionsUpdated += downloaded.length;
+          job.recentBills.unshift({
+            id: target.id,
+            session: target.session,
+            billNumber: target.billNumber,
+            versions: downloaded.length,
+          });
+          if (job.recentBills.length > 12) job.recentBills.pop();
+        } else if (hadNetworkError) {
+          job.failedBills += 1;
+        } else {
+          job.notFoundBills += 1;
+        }
+
+        job.processedBills += 1;
+        if (job.processedBills % 50 === 0) {
+          bumpDbMutationVersion();
+        }
+        job.phase = `Backfilling ${target.session} ${target.billNumber} (${job.processedBills.toLocaleString()} / ${job.totalBills.toLocaleString()})…`;
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      if (db.open) bumpDbMutationVersion();
+      job.status = job.cancelRequested ? 'cancelled' : 'completed';
+      job.phase = job.cancelRequested
+        ? `Cancelled after ${job.updatedBills.toLocaleString()} bills updated (${job.versionsUpdated.toLocaleString()} versions).`
+        : `Completed ${sessionScope}: ${job.updatedBills.toLocaleString()} bills updated (${job.versionsUpdated.toLocaleString()} versions${job.notFoundBills > 0 ? `, ${job.notFoundBills.toLocaleString()} without TLO HTML` : ''}${job.failedBills > 0 ? `, ${job.failedBills.toLocaleString()} errors` : ''}).`;
+      job.finishedAt = new Date().toISOString();
+    } catch (err) {
+      job.status = 'error';
+      job.error = err instanceof Error ? err.message : 'Redline HTML backfill failed';
+      job.phase = `Backfill failed: ${job.error}`;
+      job.finishedAt = new Date().toISOString();
+    }
+  })();
+
+  return serializeRedlineJob(job);
 }
 

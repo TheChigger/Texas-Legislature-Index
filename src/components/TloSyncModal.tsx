@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, Download, RefreshCw, CheckCircle2, AlertCircle, Square } from 'lucide-react';
-import type { TloSessionInfo, TloSyncJob } from '../server/tloFtp.ts';
+import { X, Download, RefreshCw, CheckCircle2, AlertCircle, Square, FileCode2 } from 'lucide-react';
+import type {
+  RedlineBackfillJob,
+  RedlineHtmlCoverage,
+  TloSessionInfo,
+  TloSyncJob,
+} from '../server/tloFtp.ts';
 
 interface TloSyncModalProps {
   isOpen: boolean;
@@ -13,6 +18,7 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
   onClose,
   onSyncComplete,
 }) => {
+  const [activeTab, setActiveTab] = useState<'sync' | 'redline'>('sync');
   const [sessions, setSessions] = useState<TloSessionInfo[]>([]);
   const [hostLabel, setHostLabel] = useState('ftp://ftp.legis.state.tx.us');
   const [warning, setWarning] = useState('');
@@ -34,11 +40,23 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
 
+  // Redline HTML Backfill state
+  const [redlineCoverage, setRedlineCoverage] = useState<RedlineHtmlCoverage | null>(null);
+  const [redlineJob, setRedlineJob] = useState<RedlineBackfillJob | null>(null);
+  const [redlineSession, setRedlineSession] = useState<string>('90R');
+  const [redlineAllVersions, setRedlineAllVersions] = useState<boolean>(true);
+  const [redlineConcurrency, setRedlineConcurrency] = useState<number>(8);
+  const [redlineSubmitting, setRedlineSubmitting] = useState(false);
+  const [redlineCancelling, setRedlineCancelling] = useState(false);
+  const [redlineError, setRedlineError] = useState('');
+
   const lastRefreshIngestedRef = useRef(0);
   const completedNotifiedJobRef = useRef<string | null>(null);
+  const completedRedlineJobRef = useRef<string | null>(null);
 
   const isJobRunning =
     activeJob !== null && (activeJob.status === 'discovering' || activeJob.status === 'syncing');
+  const isRedlineRunning = redlineJob !== null && redlineJob.status === 'running';
 
   // Load TLO sessions & attach to any active/recent background job when modal opens
   useEffect(() => {
@@ -72,7 +90,53 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
         }
       })
       .catch(() => {});
+
+    fetch('/api/tlo/redline-backfill/status')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.coverage) setRedlineCoverage(data.coverage as RedlineHtmlCoverage);
+        if (data.job) setRedlineJob(data.job as RedlineBackfillJob);
+      })
+      .catch(() => {});
   }, [isOpen]);
+
+  // Poll running Redline HTML backfill job
+  useEffect(() => {
+    if (!isOpen || !redlineJob) return;
+    if (redlineJob.status !== 'running') {
+      if (
+        (redlineJob.status === 'completed' || redlineJob.status === 'cancelled') &&
+        completedRedlineJobRef.current !== redlineJob.id
+      ) {
+        completedRedlineJobRef.current = redlineJob.id;
+        onSyncComplete();
+      }
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      fetch('/api/tlo/redline-backfill/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data) return;
+          if (data.coverage) setRedlineCoverage(data.coverage as RedlineHtmlCoverage);
+          if (data.job) {
+            const job = data.job as RedlineBackfillJob;
+            setRedlineJob(job);
+            if (
+              (job.status === 'completed' || job.status === 'cancelled') &&
+              completedRedlineJobRef.current !== job.id
+            ) {
+              completedRedlineJobRef.current = job.id;
+              onSyncComplete();
+            }
+          }
+        })
+        .catch(() => {});
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [isOpen, redlineJob?.id, redlineJob?.status]);
 
   // Poll running background job status
   useEffect(() => {
@@ -177,9 +241,55 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
     }
   };
 
+  const handleStartRedlineBackfill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRedlineSubmitting(true);
+    setRedlineError('');
+    setRedlineCancelling(false);
+    completedRedlineJobRef.current = null;
+    try {
+      const res = await fetch('/api/tlo/redline-backfill/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session: redlineSession,
+          includeAllVersions: redlineAllVersions,
+          concurrency: redlineConcurrency,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to start redline HTML backfill');
+      if (data.coverage) setRedlineCoverage(data.coverage as RedlineHtmlCoverage);
+      if (data.job) setRedlineJob(data.job as RedlineBackfillJob);
+    } catch (err) {
+      setRedlineError(err instanceof Error ? err.message : 'Backfill start failed');
+    } finally {
+      setRedlineSubmitting(false);
+    }
+  };
+
+  const handleCancelRedlineBackfill = async () => {
+    setRedlineCancelling(true);
+    try {
+      const res = await fetch('/api/tlo/redline-backfill/cancel', { method: 'POST' });
+      const data = await res.json();
+      if (data.coverage) setRedlineCoverage(data.coverage as RedlineHtmlCoverage);
+      if (data.job) setRedlineJob(data.job as RedlineBackfillJob);
+    } catch {
+      // keep polling
+    } finally {
+      setRedlineCancelling(false);
+    }
+  };
+
   const progressPct =
     activeJob && activeJob.totalDiscovered > 0
       ? Math.min(100, Math.round((activeJob.processedCount / activeJob.totalDiscovered) * 100))
+      : 0;
+
+  const redlineProgressPct =
+    redlineJob && redlineJob.totalBills > 0
+      ? Math.min(100, Math.round((redlineJob.processedBills / redlineJob.totalBills) * 100))
       : 0;
 
   return (
@@ -188,7 +298,7 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
         <div className="px-6 py-4 border-b border-[#DFD9CE] flex items-center justify-between bg-[#F4F0E8]">
           <div>
             <h2 className="font-display text-lg font-bold text-[#181715]">
-              Texas Legislature Online (TLO) FTP Archive Sync
+              Texas Legislature Online (TLO) Archive Sync
             </h2>
             <p className="text-xs font-mono text-[#57534E] mt-0.5">
               {hostLabel}/bills/ · Background Concurrent Worker Pool
@@ -204,6 +314,268 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
           </button>
         </div>
 
+        <div className="px-6 pt-3 border-b border-[#DFD9CE] flex items-center gap-6 bg-[#FBF9F5]">
+          <button
+            type="button"
+            onClick={() => setActiveTab('sync')}
+            className={`pb-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+              activeTab === 'sync'
+                ? 'border-[#9A3412] text-[#181715]'
+                : 'border-transparent text-[#57534E] hover:text-[#181715]'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5" />
+            Session FTP Sync
+            {isJobRunning && (
+              <span className="w-1.5 h-1.5 rounded-full bg-[#9A3412] animate-pulse" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('redline')}
+            className={`pb-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+              activeTab === 'redline'
+                ? 'border-[#9A3412] text-[#181715]'
+                : 'border-transparent text-[#57534E] hover:text-[#181715]'
+            }`}
+          >
+            <FileCode2 className="w-3.5 h-3.5" />
+            Redline HTML Backfill
+            {isRedlineRunning && (
+              <span className="w-1.5 h-1.5 rounded-full bg-[#9A3412] animate-pulse" />
+            )}
+          </button>
+        </div>
+
+        {activeTab === 'redline' ? (
+          <form onSubmit={handleStartRedlineBackfill} className="p-6 space-y-5">
+            <p className="text-xs text-[#57534E] leading-relaxed">
+              Downloads official TLO HTML bill text directly from{' '}
+              <span className="font-mono text-[#181715]">capitol.texas.gov/tlodocs</span> to
+              populate <span className="font-mono text-[#14532D]">&lt;u&gt;</span> proposed
+              additions and <span className="font-mono text-[#991B1B]">&lt;s&gt;</span> deletions
+              without re-syncing metadata. Resumable: bills that already have redline HTML are
+              automatically skipped.
+            </p>
+
+            {redlineCoverage && (
+              <div className="border border-[#DFD9CE] bg-[#FFFFFF] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#181715]">Archive Redline HTML Coverage</span>
+                  <span className="font-mono tabular-nums text-[#57534E]">
+                    {redlineCoverage.withHtml.toLocaleString()} /{' '}
+                    {redlineCoverage.totalBills.toLocaleString()} bills (
+                    {redlineCoverage.totalBills > 0
+                      ? Math.round((redlineCoverage.withHtml / redlineCoverage.totalBills) * 100)
+                      : 0}
+                    %)
+                  </span>
+                </div>
+                <div className="max-h-36 overflow-y-auto divide-y divide-[#F0ECE3] text-xs font-mono">
+                  {redlineCoverage.bySession.map((s) => {
+                    const pct = s.totalBills > 0 ? Math.round((s.withHtml / s.totalBills) * 100) : 0;
+                    return (
+                      <div key={s.session} className="py-1.5 flex items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={isRedlineRunning}
+                          onClick={() => setRedlineSession(s.session)}
+                          className={`w-12 text-left font-semibold cursor-pointer ${
+                            redlineSession === s.session
+                              ? 'text-[#9A3412]'
+                              : 'text-[#181715] hover:text-[#9A3412]'
+                          }`}
+                        >
+                          {s.session}
+                        </button>
+                        <div className="flex-1 h-1.5 bg-[#EDE8DF] overflow-hidden">
+                          <div
+                            className={`h-full ${pct === 100 ? 'bg-[#14532D]' : 'bg-[#9A3412]'}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <span className="w-28 text-right tabular-nums text-[#57534E]">
+                          {s.withHtml.toLocaleString()} / {s.totalBills.toLocaleString()}
+                        </span>
+                        <span className="w-10 text-right tabular-nums text-[#78716C]">{pct}%</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] mb-1.5">
+                  Target Session
+                </label>
+                <select
+                  value={redlineSession}
+                  disabled={isRedlineRunning}
+                  onChange={(e) => setRedlineSession(e.target.value)}
+                  className="w-full px-3 py-2 border border-[#C5BDB0] bg-[#FFFFFF] text-sm text-[#181715] rounded disabled:opacity-60"
+                >
+                  {(redlineCoverage?.bySession ?? []).map((s) => (
+                    <option key={s.session} value={s.session}>
+                      {s.session} — {s.missingHtml.toLocaleString()} missing (
+                      {s.totalBills.toLocaleString()} total)
+                    </option>
+                  ))}
+                  <option value="ALL">
+                    ALL SESSIONS — {(redlineCoverage?.missingHtml ?? 0).toLocaleString()} missing
+                  </option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] mb-1.5">
+                  Parallel HTTPS Workers
+                </label>
+                <select
+                  value={redlineConcurrency}
+                  disabled={isRedlineRunning}
+                  onChange={(e) => setRedlineConcurrency(Number(e.target.value))}
+                  className="w-full px-3 py-2 border border-[#C5BDB0] bg-[#FFFFFF] text-xs text-[#181715] rounded disabled:opacity-60"
+                >
+                  <option value={4}>4 workers (gentle)</option>
+                  <option value={8}>8 workers (recommended)</option>
+                  <option value={12}>12 workers (fast)</option>
+                </select>
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-[#181715] cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={isRedlineRunning}
+                checked={redlineAllVersions}
+                onChange={(e) => setRedlineAllVersions(e.target.checked)}
+                className="w-4 h-4 accent-[#9A3412] mt-0.5 shrink-0"
+              />
+              <span>
+                Backfill all bill versions (Introduced, Committee Report, Engrossed, Enrolled) —
+                uncheck to fetch only the latest version per bill for faster backfill
+              </span>
+            </label>
+
+            {redlineError && (
+              <div className="p-3 border border-[#991B1B]/40 bg-[#FEE2E2]/50 text-xs text-[#991B1B]">
+                {redlineError}
+              </div>
+            )}
+
+            {redlineJob && (
+              <div
+                className={`p-4 border space-y-3 ${
+                  redlineJob.status === 'error'
+                    ? 'border-[#991B1B]/40 bg-[#FEE2E2]/30'
+                    : redlineJob.status === 'completed'
+                      ? 'border-[#14532D]/30 bg-[#DCFCE7]/35'
+                      : 'border-[#C5BDB0] bg-[#F4F0E8]/70'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs font-medium text-[#181715]">
+                    {isRedlineRunning ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#9A3412] shrink-0" />
+                    ) : redlineJob.status === 'completed' ? (
+                      <CheckCircle2 className="w-4 h-4 text-[#14532D] shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-[#92400E] shrink-0" />
+                    )}
+                    <span>{redlineJob.phase}</span>
+                  </div>
+                  {redlineJob.totalBills > 0 && (
+                    <span className="font-mono text-xs tabular-nums text-[#57534E] shrink-0">
+                      {redlineJob.processedBills.toLocaleString()} /{' '}
+                      {redlineJob.totalBills.toLocaleString()} ({redlineProgressPct}%)
+                    </span>
+                  )}
+                </div>
+
+                {redlineJob.totalBills > 0 && (
+                  <div className="w-full h-2 bg-[#DFD9CE] overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        redlineJob.status === 'completed'
+                          ? 'bg-[#14532D]'
+                          : redlineJob.status === 'cancelled'
+                            ? 'bg-[#92400E]'
+                            : 'bg-[#9A3412]'
+                      }`}
+                      style={{ width: `${redlineProgressPct}%` }}
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-4 gap-2 text-[11px] font-mono tabular-nums text-[#57534E]">
+                  <div>
+                    <span className="block text-[10px] uppercase">Updated</span>
+                    <span className="text-[#181715] font-semibold">
+                      {redlineJob.updatedBills.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] uppercase">Versions</span>
+                    <span className="text-[#181715] font-semibold">
+                      {redlineJob.versionsUpdated.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] uppercase">No HTML</span>
+                    <span className="text-[#181715] font-semibold">
+                      {redlineJob.notFoundBills.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] uppercase">Errors</span>
+                    <span className="text-[#181715] font-semibold">
+                      {redlineJob.failedBills.toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-[#DFD9CE] flex items-center justify-between gap-3">
+              <span className="text-xs text-[#78716C]">
+                Runs in background if you close this window.
+              </span>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 text-xs font-medium text-[#57534E] border border-[#C5BDB0] rounded hover:text-[#181715] cursor-pointer"
+                >
+                  {isRedlineRunning ? 'Run in Background' : 'Close'}
+                </button>
+                {isRedlineRunning ? (
+                  <button
+                    type="button"
+                    disabled={redlineCancelling}
+                    onClick={handleCancelRedlineBackfill}
+                    className="px-4 py-2 text-xs font-medium bg-[#181715] text-[#FBF9F5] rounded hover:bg-[#33312E] disabled:opacity-60 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    {redlineCancelling ? 'Stopping…' : 'Cancel Backfill'}
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={redlineSubmitting}
+                    className="px-4 py-2 text-xs font-medium bg-[#9A3412] text-[#FBF9F5] rounded hover:bg-[#7C2D12] disabled:opacity-60 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <FileCode2 className="w-3.5 h-3.5" />
+                    {redlineSession === 'ALL'
+                      ? 'Backfill All Sessions'
+                      : `Backfill ${redlineSession} HTML`}
+                  </button>
+                )}
+              </div>
+            </div>
+          </form>
+        ) : (
         <form onSubmit={handleStartSync} className="p-6 space-y-5">
           {warning && (
             <div className="p-3 border border-[#DFD9CE] bg-[#F4F0E8] text-xs text-[#92400E] flex items-start gap-2">
@@ -549,6 +921,7 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
             </div>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

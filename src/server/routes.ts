@@ -15,11 +15,15 @@ import {
 } from './db.ts';
 import { computeLineDiff } from './diff.ts';
 import {
+  cancelRedlineHtmlBackfill,
   cancelTloSyncJob,
   fetchAndStoreBillRedlineHtml,
   getLatestTloSyncJob,
+  getRedlineBackfillJob,
+  getRedlineHtmlCoverage,
   getTloSyncJob,
   listTloFtpSessions,
+  startRedlineHtmlBackfill,
   startTloSyncJob,
   syncFromTloFtp,
   syncLegislatorsFromTloFtp,
@@ -2551,6 +2555,34 @@ apiRouter.post('/tlo/sync-cancel/:jobId', (req, res) => {
     return res.status(404).json({ error: 'Sync job not found' });
   }
   res.json({ job });
+});
+
+apiRouter.get('/tlo/redline-backfill/status', (_req, res) => {
+  res.json({
+    coverage: getRedlineHtmlCoverage(),
+    job: getRedlineBackfillJob(),
+  });
+});
+
+apiRouter.post('/tlo/redline-backfill/start', (req, res) => {
+  const { session, includeAllVersions, concurrency } = req.body ?? {};
+  const job = startRedlineHtmlBackfill({
+    session: typeof session === 'string' && session.trim() ? session.trim() : '90R',
+    includeAllVersions: includeAllVersions !== false,
+    concurrency: concurrency ? Number(concurrency) : 8,
+  });
+  res.status(202).json({
+    job,
+    coverage: getRedlineHtmlCoverage(),
+  });
+});
+
+apiRouter.post('/tlo/redline-backfill/cancel', (_req, res) => {
+  const job = cancelRedlineHtmlBackfill();
+  res.json({
+    job,
+    coverage: getRedlineHtmlCoverage(),
+  });
 });
 
 // 11. Optional Secondary AI Brief via Local OpenAI-Compatible LLM (Ollama / llama.cpp / vLLM)
