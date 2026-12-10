@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ZoomIn, ZoomOut, RotateCcw, ArrowUpRight } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ZoomIn, ZoomOut, RotateCcw, ArrowUpRight, Search, X, Crosshair } from 'lucide-react';
 import type { NetworkEdge, NetworkGraph, NetworkLayer, NetworkNode } from '../types.ts';
 
 interface NetworkMapViewProps {
@@ -19,12 +19,13 @@ interface SimNode extends NetworkNode {
 }
 
 const LAYER_META: Array<{ id: NetworkLayer; label: string; color: string; dashed?: boolean }> = [
-  { id: 'money', label: 'Donor & PAC Money Flows', color: '#9A3412' },
-  { id: 'lineage', label: 'Co-Sponsorship & Bill Lineage', color: '#1E3A5F' },
-  { id: 'committee', label: 'Committee & Chair Clusters', color: '#14532D' },
-  { id: 'keyword', label: 'Cross-Bill Keyword Overlap', color: '#78716C', dashed: true },
-  { id: 'public', label: 'Public Testimony & Outreach', color: '#92400E' },
+  { id: 'sponsorship', label: 'Authors & Co-Sponsors', color: '#1E3A5F' },
+  { id: 'companion', label: 'Companions & Related Bills', color: '#9A3412', dashed: true },
+  { id: 'committee', label: 'Standing Committees', color: '#14532D' },
+  { id: 'public', label: 'TLO Public Witnesses', color: '#92400E' },
 ];
+
+const QUICK_TOPICS = ['Confederate', 'Property Tax', 'Public Education', 'Grid'];
 
 export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   activeSession,
@@ -35,17 +36,20 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   refreshSignal,
 }) => {
   const [graph, setGraph] = useState<NetworkGraph | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [searchInput, setSearchInput] = useState('');
+  const [submittedQuery, setSubmittedQuery] = useState('');
+  const [localFocusId, setLocalFocusId] = useState(focusEntityId || '');
+  const [billLimit, setBillLimit] = useState(18);
+
   const [layers, setLayers] = useState<Record<NetworkLayer, boolean>>({
-    money: true,
-    lineage: true,
+    sponsorship: true,
+    companion: true,
     committee: true,
-    keyword: true,
     public: true,
   });
-  const [minContribution, setMinContribution] = useState(0);
-  const [minOverlap, setMinOverlap] = useState(3);
   const [selectedNodeId, setSelectedNodeId] = useState<string>(focusEntityId || '');
-  const [hopDepth, setHopDepth] = useState<'all' | '1' | '2'>(focusEntityId ? '1' : 'all');
+  const [hopDepth, setHopDepth] = useState<'all' | '1' | '2'>('all');
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
 
@@ -62,22 +66,43 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
   useEffect(() => {
     if (focusEntityId) {
+      setLocalFocusId(focusEntityId);
       setSelectedNodeId(focusEntityId);
-      setHopDepth('1');
+      setSubmittedQuery('');
+      setSearchInput('');
+      setHopDepth('all');
     }
   }, [focusEntityId]);
 
   useEffect(() => {
     const params = new URLSearchParams();
     if (activeSession) params.set('session', activeSession);
-    params.set('minContribution', String(minContribution));
-    params.set('minOverlap', String(minOverlap));
+    if (localFocusId) params.set('focusId', localFocusId);
+    else if (submittedQuery) params.set('q', submittedQuery);
+    params.set('limit', String(billLimit));
 
+    let cancelled = false;
+    setLoading(true);
     fetch(`/api/network?${params.toString()}`)
       .then((r) => r.json())
-      .then((data: NetworkGraph) => setGraph(data))
-      .catch(() => {});
-  }, [activeSession, minContribution, minOverlap, refreshSignal]);
+      .then((data: NetworkGraph) => {
+        if (cancelled) return;
+        setGraph(data);
+        if (localFocusId && data.nodes.some((n) => n.id === localFocusId)) {
+          setSelectedNodeId(localFocusId);
+        } else if (selectedNodeId && !data.nodes.some((n) => n.id === selectedNodeId)) {
+          setSelectedNodeId('');
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession, localFocusId, submittedQuery, billLimit, refreshSignal]);
 
   // Filter visible edges & nodes by active layers and optional ego-network hop depth
   const visible = useMemo(() => {
@@ -91,7 +116,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         connectedIds.add(e.source);
         connectedIds.add(e.target);
       }
-      const nodes = graph.nodes.filter((n) => connectedIds.has(n.id) || n.id === selectedNodeId);
+      const nodes = graph.nodes.filter(
+        (n) => connectedIds.has(n.id) || n.id === selectedNodeId || n.kind === 'bill'
+      );
       return { nodes, edges: activeEdges };
     }
 
@@ -116,18 +143,144 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     return { nodes: filteredNodes, edges: filteredEdges };
   }, [graph, layers, selectedNodeId, hopDepth]);
 
-  // Initialize deterministic clustered positions when visible graph changes
+  // Draw a single crisp frame on demand
+  const drawCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const nodes = simNodesRef.current;
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    const w = canvas.width;
+    const h = canvas.height;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#FBF9F5';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.save();
+    ctx.translate(w / 2 + pan.x, h / 2 + pan.y);
+    ctx.scale(zoom, zoom);
+    ctx.translate(-w / 2, -h / 2);
+
+    // Draw Edges
+    for (const e of visible.edges) {
+      const s = nodeById.get(e.source);
+      const t = nodeById.get(e.target);
+      if (!s || !t) continue;
+
+      const isHighlighted =
+        selectedNodeId && (e.source === selectedNodeId || e.target === selectedNodeId);
+      const dimOthers = Boolean(selectedNodeId) && !isHighlighted;
+
+      ctx.save();
+      ctx.globalAlpha = dimOthers ? 0.14 : isHighlighted ? 0.92 : 0.48;
+      ctx.lineWidth = isHighlighted ? Math.max(1.8, e.weight * 0.7) : Math.max(1, e.weight * 0.45);
+      if (e.layer === 'sponsorship') ctx.strokeStyle = '#1E3A5F';
+      else if (e.layer === 'committee') ctx.strokeStyle = '#14532D';
+      else if (e.layer === 'public') ctx.strokeStyle = '#92400E';
+      else {
+        ctx.strokeStyle = '#9A3412';
+        ctx.setLineDash([5, 4]);
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y);
+      ctx.lineTo(t.x, t.y);
+      ctx.stroke();
+
+      if (isHighlighted && e.label) {
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#181715';
+        ctx.font = '500 9px "Roboto Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(e.label, (s.x + t.x) / 2, (s.y + t.y) / 2 - 4);
+      }
+      ctx.restore();
+    }
+
+    // Draw Nodes
+    for (const n of nodes) {
+      const isSelected = n.id === selectedNodeId;
+      const isConnected =
+        !selectedNodeId ||
+        isSelected ||
+        visible.edges.some(
+          (e) =>
+            (e.source === selectedNodeId && e.target === n.id) ||
+            (e.target === selectedNodeId && e.source === n.id)
+        );
+
+      const radius = isSelected ? 11 : n.kind === 'committee' ? 9 : 8;
+      ctx.save();
+      ctx.globalAlpha = isConnected ? 1 : 0.25;
+
+      if (n.kind === 'bill') {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(n.x - radius, n.y - radius * 0.8, radius * 2, radius * 1.6);
+        ctx.lineWidth = isSelected ? 2.5 : 1.5;
+        ctx.strokeStyle = '#1E3A5F';
+        ctx.strokeRect(n.x - radius, n.y - radius * 0.8, radius * 2, radius * 1.6);
+      } else if (n.kind === 'committee') {
+        ctx.beginPath();
+        for (let k = 0; k < 6; k++) {
+          const ang = (Math.PI / 3) * k;
+          const px = n.x + Math.cos(ang) * (radius + 1);
+          const py = n.y + Math.sin(ang) * (radius + 1);
+          if (k === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fillStyle = '#DCFCE7';
+        ctx.fill();
+        ctx.lineWidth = isSelected ? 2.5 : 1.5;
+        ctx.strokeStyle = '#14532D';
+        ctx.stroke();
+      } else if (n.kind === 'public_bloc') {
+        ctx.beginPath();
+        ctx.moveTo(n.x, n.y - radius - 2);
+        ctx.lineTo(n.x + radius + 2, n.y + radius);
+        ctx.lineTo(n.x - radius - 2, n.y + radius);
+        ctx.closePath();
+        ctx.fillStyle = '#FEF3C7';
+        ctx.fill();
+        ctx.lineWidth = isSelected ? 2.5 : 1.5;
+        ctx.strokeStyle = '#92400E';
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = n.party === 'D' ? '#1E3A5F' : '#181715';
+        ctx.fill();
+        if (isSelected) {
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = '#9A3412';
+          ctx.stroke();
+        }
+      }
+
+      ctx.fillStyle = '#181715';
+      ctx.font = isSelected ? '700 11px "Roboto", sans-serif' : '500 10px "Roboto", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(n.label, n.x, n.y + radius + 13);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, [visible.edges, selectedNodeId, zoom, pan]);
+
+  // Initialize node positions & run finite settling simulation (stops automatically — zero idle CPU)
   useEffect(() => {
     const width = 920;
     const height = 620;
     const prevMap = new Map(simNodesRef.current.map((n) => [n.id, n]));
 
     const kindAngles: Record<NetworkNode['kind'], number> = {
-      donor: -Math.PI * 0.75,
-      politician: -Math.PI * 0.25,
-      committee: Math.PI * 0.25,
-      bill: Math.PI * 0.75,
-      public_bloc: Math.PI * 0.5,
+      politician: -Math.PI * 0.75,
+      bill: -Math.PI * 0.15,
+      committee: Math.PI * 0.3,
+      public_bloc: Math.PI * 0.75,
     };
 
     const nextSim: SimNode[] = visible.nodes.map((n, i) => {
@@ -135,8 +288,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       if (existing) {
         return { ...n, x: existing.x, y: existing.y, vx: 0, vy: 0 };
       }
-      const baseAngle = kindAngles[n.kind] + (i % 11) * 0.22;
-      const r = 140 + (i % 5) * 32;
+      if (n.id === localFocusId) {
+        return { ...n, x: width / 2, y: height / 2, vx: 0, vy: 0 };
+      }
+      const baseAngle = kindAngles[n.kind] + (i % 13) * 0.28;
+      const r = 135 + (i % 5) * 34;
       return {
         ...n,
         x: width / 2 + Math.cos(baseAngle) * r,
@@ -146,215 +302,82 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       };
     });
     simNodesRef.current = nextSim;
-  }, [visible.nodes]);
-
-  // Force simulation & Canvas render loop
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
 
     let animId = 0;
     let tick = 0;
+    const maxTicks = 140;
 
-    const renderFrame = () => {
+    const stepPhysics = () => {
       const nodes = simNodesRef.current;
       const nodeById = new Map(nodes.map((n) => [n.id, n]));
-      const w = canvas.width;
-      const h = canvas.height;
+      const kRepel = 3100;
 
-      // Run light settling physics for the first 180 frames
-      if (tick < 180 && nodes.length > 0) {
-        const kRepel = 2600;
-        for (let i = 0; i < nodes.length; i++) {
-          const a = nodes[i];
-          // Gentle center pull
-          a.vx += (w / 2 - a.x) * 0.0025;
-          a.vy += (h / 2 - a.y) * 0.0025;
+      for (let i = 0; i < nodes.length; i++) {
+        const a = nodes[i];
+        a.vx += (width / 2 - a.x) * 0.0028;
+        a.vy += (height / 2 - a.y) * 0.0028;
 
-          for (let j = i + 1; j < nodes.length; j++) {
-            const b = nodes[j];
-            const dx = a.x - b.x;
-            const dy = a.y - b.y;
-            const distSq = dx * dx + dy * dy + 40;
-            const force = kRepel / distSq;
-            const dist = Math.sqrt(distSq);
-            const fx = (dx / dist) * force;
-            const fy = (dy / dist) * force;
-            a.vx += fx;
-            a.vy += fy;
-            b.vx -= fx;
-            b.vy -= fy;
-          }
+        for (let j = i + 1; j < nodes.length; j++) {
+          const b = nodes[j];
+          const dx = a.x - b.x;
+          const dy = a.y - b.y;
+          const distSq = dx * dx + dy * dy + 50;
+          const force = kRepel / distSq;
+          const dist = Math.sqrt(distSq);
+          const fx = (dx / dist) * force;
+          const fy = (dy / dist) * force;
+          a.vx += fx;
+          a.vy += fy;
+          b.vx -= fx;
+          b.vy -= fy;
         }
-
-        for (const e of visible.edges) {
-          const s = nodeById.get(e.source);
-          const t = nodeById.get(e.target);
-          if (!s || !t) continue;
-          const dx = t.x - s.x;
-          const dy = t.y - s.y;
-          const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-          const targetLen = e.layer === 'keyword' ? 145 : 115;
-          const spring = (dist - targetLen) * 0.014;
-          const fx = (dx / dist) * spring;
-          const fy = (dy / dist) * spring;
-          s.vx += fx;
-          s.vy += fy;
-          t.vx -= fx;
-          t.vy -= fy;
-        }
-
-        for (const n of nodes) {
-          if (dragRef.current.type === 'node' && dragRef.current.nodeId === n.id) continue;
-          n.vx *= 0.82;
-          n.vy *= 0.82;
-          n.x = Math.max(45, Math.min(w - 45, n.x + n.vx));
-          n.y = Math.max(45, Math.min(h - 45, n.y + n.vy));
-        }
-        tick++;
       }
 
-      // Draw Broadsheet Paper Canvas
-      ctx.clearRect(0, 0, w, h);
-      ctx.fillStyle = '#FBF9F5';
-      ctx.fillRect(0, 0, w, h);
-
-      ctx.save();
-      ctx.translate(w / 2 + pan.x, h / 2 + pan.y);
-      ctx.scale(zoom, zoom);
-      ctx.translate(-w / 2, -h / 2);
-
-      // Draw Edges
       for (const e of visible.edges) {
         const s = nodeById.get(e.source);
         const t = nodeById.get(e.target);
         if (!s || !t) continue;
-
-        const isHighlighted =
-          selectedNodeId && (e.source === selectedNodeId || e.target === selectedNodeId);
-        const dimOthers = Boolean(selectedNodeId) && !isHighlighted;
-
-        ctx.save();
-        ctx.globalAlpha = dimOthers ? 0.14 : isHighlighted ? 0.92 : 0.45;
-        ctx.lineWidth = isHighlighted ? Math.max(1.8, e.weight * 0.7) : Math.max(1, e.weight * 0.45);
-        if (e.layer === 'money') ctx.strokeStyle = '#9A3412';
-        else if (e.layer === 'lineage') ctx.strokeStyle = '#1E3A5F';
-        else if (e.layer === 'committee') ctx.strokeStyle = '#14532D';
-        else if (e.layer === 'public') ctx.strokeStyle = '#92400E';
-        else {
-          ctx.strokeStyle = '#78716C';
-          ctx.setLineDash([4, 4]);
-        }
-
-        ctx.beginPath();
-        ctx.moveTo(s.x, s.y);
-        ctx.lineTo(t.x, t.y);
-        ctx.stroke();
-
-        if (isHighlighted && e.label) {
-          ctx.setLineDash([]);
-          ctx.fillStyle = '#181715';
-          ctx.font = '500 9px "Roboto Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.fillText(e.label, (s.x + t.x) / 2, (s.y + t.y) / 2 - 4);
-        }
-        ctx.restore();
+        const dx = t.x - s.x;
+        const dy = t.y - s.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const targetLen = e.layer === 'companion' ? 140 : 118;
+        const spring = (dist - targetLen) * 0.015;
+        const fx = (dx / dist) * spring;
+        const fy = (dy / dist) * spring;
+        s.vx += fx;
+        s.vy += fy;
+        t.vx -= fx;
+        t.vy -= fy;
       }
 
-      // Draw Nodes
       for (const n of nodes) {
-        const isSelected = n.id === selectedNodeId;
-        const isConnected =
-          !selectedNodeId ||
-          isSelected ||
-          visible.edges.some(
-            (e) =>
-              (e.source === selectedNodeId && e.target === n.id) ||
-              (e.target === selectedNodeId && e.source === n.id)
-          );
-
-        const radius = isSelected ? 11 : n.kind === 'committee' ? 9 : 8;
-        ctx.save();
-        ctx.globalAlpha = isConnected ? 1 : 0.25;
-
-        if (n.kind === 'donor') {
-          // Diamond shape for PAC / Donor
-          ctx.beginPath();
-          ctx.moveTo(n.x, n.y - radius - 2);
-          ctx.lineTo(n.x + radius + 2, n.y);
-          ctx.lineTo(n.x, n.y + radius + 2);
-          ctx.lineTo(n.x - radius - 2, n.y);
-          ctx.closePath();
-          ctx.fillStyle = '#F4F0E8';
-          ctx.fill();
-          ctx.lineWidth = isSelected ? 2.5 : 1.5;
-          ctx.strokeStyle = '#9A3412';
-          ctx.stroke();
-        } else if (n.kind === 'bill') {
-          // Crisp rectangular document node for Bills
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(n.x - radius, n.y - radius * 0.8, radius * 2, radius * 1.6);
-          ctx.lineWidth = isSelected ? 2.5 : 1.5;
-          ctx.strokeStyle = '#1E3A5F';
-          ctx.strokeRect(n.x - radius, n.y - radius * 0.8, radius * 2, radius * 1.6);
-        } else if (n.kind === 'committee') {
-          // Hexagon for Committees
-          ctx.beginPath();
-          for (let k = 0; k < 6; k++) {
-            const ang = (Math.PI / 3) * k;
-            const px = n.x + Math.cos(ang) * (radius + 1);
-            const py = n.y + Math.sin(ang) * (radius + 1);
-            if (k === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.closePath();
-          ctx.fillStyle = '#DCFCE7';
-          ctx.fill();
-          ctx.lineWidth = isSelected ? 2.5 : 1.5;
-          ctx.strokeStyle = '#14532D';
-          ctx.stroke();
-        } else if (n.kind === 'public_bloc') {
-          // Upward triangle for Public Witness & Constituent Blocs
-          ctx.beginPath();
-          ctx.moveTo(n.x, n.y - radius - 2);
-          ctx.lineTo(n.x + radius + 2, n.y + radius);
-          ctx.lineTo(n.x - radius - 2, n.y + radius);
-          ctx.closePath();
-          ctx.fillStyle = '#FEF3C7';
-          ctx.fill();
-          ctx.lineWidth = isSelected ? 2.5 : 1.5;
-          ctx.strokeStyle = '#92400E';
-          ctx.stroke();
-        } else {
-          // Circle for Politicians
-          ctx.beginPath();
-          ctx.arc(n.x, n.y, radius, 0, Math.PI * 2);
-          ctx.fillStyle = n.party === 'D' ? '#1E3A5F' : '#181715';
-          ctx.fill();
-          if (isSelected) {
-            ctx.lineWidth = 3;
-            ctx.strokeStyle = '#9A3412';
-            ctx.stroke();
-          }
-        }
-
-        // Crisp ink label
-        ctx.fillStyle = '#181715';
-        ctx.font = isSelected ? '700 11px "Roboto", sans-serif' : '500 10px "Roboto", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(n.label, n.x, n.y + radius + 13);
-        ctx.restore();
+        if (dragRef.current.type === 'node' && dragRef.current.nodeId === n.id) continue;
+        n.vx *= 0.8;
+        n.vy *= 0.8;
+        n.x = Math.max(48, Math.min(width - 48, n.x + n.vx));
+        n.y = Math.max(48, Math.min(height - 48, n.y + n.vy));
       }
 
-      ctx.restore();
-      animId = requestAnimationFrame(renderFrame);
+      drawCanvas();
+      tick++;
+      if (tick < maxTicks && nodes.length > 0) {
+        animId = requestAnimationFrame(stepPhysics);
+      }
     };
 
-    animId = requestAnimationFrame(renderFrame);
+    if (nextSim.length > 0) {
+      animId = requestAnimationFrame(stepPhysics);
+    } else {
+      drawCanvas();
+    }
+
     return () => cancelAnimationFrame(animId);
-  }, [visible, selectedNodeId, zoom, pan]);
+  }, [visible.nodes, visible.edges, localFocusId]);
+
+  // Redraw immediately when zoom, pan, or selectedNodeId changes (without restarting physics)
+  useEffect(() => {
+    drawCanvas();
+  }, [drawCanvas]);
 
   const screenToWorld = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -412,12 +435,52 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
       if (node) {
         node.x = pt.x;
         node.y = pt.y;
+        drawCanvas();
       }
     }
   };
 
   const handleMouseUp = () => {
     dragRef.current.type = 'none';
+  };
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchInput.trim();
+    setLocalFocusId('');
+    setSelectedNodeId('');
+    setHopDepth('all');
+    setSubmittedQuery(q);
+    if (focusEntityId) onClearFocus();
+  };
+
+  const handleClearSearch = () => {
+    setSearchInput('');
+    setSubmittedQuery('');
+    setLocalFocusId('');
+    setSelectedNodeId('');
+    setHopDepth('all');
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    onClearFocus();
+  };
+
+  const handleFocusOnNode = (node: NetworkNode) => {
+    if (node.kind === 'bill' || node.kind === 'politician') {
+      setLocalFocusId(node.id);
+      setSelectedNodeId(node.id);
+      setSubmittedQuery('');
+      setSearchInput('');
+      setHopDepth('all');
+      setPan({ x: 0, y: 0 });
+    } else if (node.kind === 'committee') {
+      setLocalFocusId('');
+      setSelectedNodeId('');
+      setSearchInput(node.entityId);
+      setSubmittedQuery(node.entityId);
+      setHopDepth('all');
+      setPan({ x: 0, y: 0 });
+    }
   };
 
   const selectedNode = useMemo(
@@ -438,8 +501,87 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Controls Bar */}
-      <div className="border border-[#DFD9CE] bg-[#F4F0E8] p-4 flex flex-wrap items-center justify-between gap-4">
+      {/* Search & Focus Bar */}
+      <div className="border border-[#DFD9CE] bg-[#FFFFFF] p-4 space-y-3">
+        <form onSubmit={handleSearchSubmit} className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 min-w-[240px]">
+            <Search className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Graph any bill # (HB 407), legislator (Bucy), committee, or topic…"
+              className="w-full pl-9 pr-8 py-2 border border-[#C5BDB0] bg-[#FBF9F5] text-sm text-[#181715] rounded focus:outline-none focus:border-[#9A3412]"
+            />
+            {(searchInput || submittedQuery || localFocusId) && (
+              <button
+                type="button"
+                onClick={handleClearSearch}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#78716C] hover:text-[#181715] cursor-pointer"
+                aria-label="Clear network search"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            className="px-4 py-2 text-xs font-medium bg-[#181715] text-[#FBF9F5] rounded hover:bg-[#33312E] cursor-pointer"
+          >
+            Focus Graph
+          </button>
+
+          <select
+            value={billLimit}
+            onChange={(e) => setBillLimit(Number(e.target.value))}
+            className="px-2.5 py-2 border border-[#C5BDB0] bg-[#FFFFFF] text-xs font-mono text-[#181715] rounded"
+            aria-label="Maximum bills in graph"
+          >
+            <option value={10}>Up to 10 bills</option>
+            <option value={18}>Up to 18 bills</option>
+            <option value={28}>Up to 28 bills</option>
+          </select>
+        </form>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[#78716C] mr-1">Quick focus:</span>
+            {QUICK_TOPICS.map((topic) => (
+              <button
+                key={topic}
+                type="button"
+                onClick={() => {
+                  setLocalFocusId('');
+                  setSearchInput(topic);
+                  setSubmittedQuery(topic);
+                  setSelectedNodeId('');
+                  setHopDepth('all');
+                }}
+                className={`px-2 py-0.5 rounded border text-[11px] cursor-pointer transition-colors ${
+                  submittedQuery === topic
+                    ? 'bg-[#9A3412] text-[#FBF9F5] border-[#9A3412]'
+                    : 'bg-[#F4F0E8] text-[#181715] border-[#DFD9CE] hover:border-[#9A3412]'
+                }`}
+              >
+                {topic}
+              </button>
+            ))}
+          </div>
+
+          {graph && (
+            <span className="font-mono text-[11px] text-[#57534E] tabular-nums">
+              Showing <strong className="text-[#181715]">{graph.focusLabel}</strong>
+              {graph.totalMatchingBills > 0 && (
+                <> · {graph.totalMatchingBills.toLocaleString()} total matching bills</>
+              )}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Layer & Hop Controls Bar */}
+      <div className="border border-[#DFD9CE] bg-[#F4F0E8] px-4 py-3 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-4">
           {LAYER_META.map((layer) => (
             <label
@@ -473,17 +615,16 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               setSelectedNodeId(e.target.value);
               if (!e.target.value) {
                 setHopDepth('all');
-                onClearFocus();
               } else if (hopDepth === 'all') {
                 setHopDepth('1');
               }
             }}
             className="px-2.5 py-1.5 bg-[#FFFFFF] border border-[#C5BDB0] rounded text-xs max-w-[220px]"
           >
-            <option value="">All Entities ({graph?.nodes.length ?? 0})</option>
+            <option value="">All Visible Entities ({graph?.nodes.length ?? 0})</option>
             {graph?.nodes.map((n) => (
               <option key={n.id} value={n.id}>
-                [{n.kind.toUpperCase()}] {n.label}
+                [{n.kind === 'public_bloc' ? 'WITNESS' : n.kind.toUpperCase()}] {n.label}
               </option>
             ))}
           </select>
@@ -507,34 +648,6 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               </button>
             ))}
           </div>
-
-          <label className="inline-flex items-center gap-1.5 text-[#57534E] font-mono tabular-nums">
-            <span>Min PAC $</span>
-            <input
-              type="range"
-              min={0}
-              max={150000}
-              step={25000}
-              value={minContribution}
-              onChange={(e) => setMinContribution(Number(e.target.value))}
-              className="w-20 accent-[#9A3412]"
-            />
-            <span>${(minContribution / 1000).toFixed(0)}k</span>
-          </label>
-
-          <label className="inline-flex items-center gap-1.5 text-[#57534E] font-mono tabular-nums">
-            <span>Min Terms</span>
-            <input
-              type="range"
-              min={2}
-              max={6}
-              step={1}
-              value={minOverlap}
-              onChange={(e) => setMinOverlap(Number(e.target.value))}
-              className="w-16 accent-[#1E3A5F]"
-            />
-            <span>{minOverlap}</span>
-          </label>
         </div>
       </div>
 
@@ -543,7 +656,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
         <div className="lg:col-span-8 border border-[#DFD9CE] bg-[#FBF9F5] relative">
           <div className="px-4 py-2 border-b border-[#DFD9CE] bg-[#FFFFFF] flex items-center justify-between text-xs font-mono text-[#57534E] tabular-nums">
             <span>
-              {visible.nodes.length} nodes · {visible.edges.length} connections (drag nodes to rearrange, click to inspect)
+              {loading
+                ? 'Loading TLO network…'
+                : `${visible.nodes.length} nodes · ${visible.edges.length} real TLO connections (drag nodes, click to inspect)`}
             </span>
             <div className="flex items-center gap-1">
               <button
@@ -564,13 +679,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setZoom(1);
-                  setPan({ x: 0, y: 0 });
-                  setSelectedNodeId('');
-                  setHopDepth('all');
-                  onClearFocus();
-                }}
+                onClick={handleClearSearch}
                 className="p-1 hover:text-[#181715] cursor-pointer"
                 aria-label="Reset network view"
               >
@@ -593,9 +702,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           <div className="px-4 py-2 border-t border-[#DFD9CE] bg-[#FFFFFF] flex flex-wrap items-center gap-4 text-[11px] font-mono text-[#57534E]">
             <span>Shapes: ● Politician (Black R / Lapis D)</span>
             <span>■ Bill</span>
-            <span>◆ PAC / Donor</span>
-            <span>⬡ Committee</span>
-            <span>▲ Public Testimony / Constituent Bloc</span>
+            <span>⬡ Standing Committee</span>
+            <span>▲ TLO Witness Bloc</span>
           </div>
         </div>
 
@@ -608,15 +716,16 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           {!selectedNode ? (
             <div className="p-6 text-xs text-[#57534E] space-y-3">
               <p>
-                Click any Legislator, Bill, PAC Donor, Committee, or Public Testimony Bloc on the network canvas to inspect its multi-layer connections.
+                Click any Legislator, Bill, Standing Committee, or Public Witness Bloc on the
+                canvas to inspect its verified TLO connections—or search above to center the graph
+                on any topic, bill, or author.
               </p>
               {graph && (
                 <div className="pt-3 border-t border-[#DFD9CE] space-y-1.5 font-mono tabular-nums">
-                  <div>Donor Money Edges: {graph.stats.moneyEdges}</div>
-                  <div>Bill & Sponsorship Edges: {graph.stats.lineageEdges}</div>
-                  <div>Committee Gatekeeping Edges: {graph.stats.committeeEdges}</div>
-                  <div>Keyword Overlap Edges: {graph.stats.keywordEdges}</div>
-                  <div>Public Testimony Edges: {graph.stats.publicEdges}</div>
+                  <div>Author & Co-Sponsor Edges: {graph.stats.sponsorshipEdges}</div>
+                  <div>Companion & Related Bill Edges: {graph.stats.companionEdges}</div>
+                  <div>Committee Referral Edges: {graph.stats.committeeEdges}</div>
+                  <div>TLO Public Witness Edges: {graph.stats.publicEdges}</div>
                 </div>
               )}
             </div>
@@ -624,7 +733,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             <div className="p-4 space-y-4">
               <div>
                 <div className="text-[11px] font-mono uppercase text-[#9A3412]">
-                  {selectedNode.kind === 'public_bloc' ? 'Public Testimony Bloc' : selectedNode.kind}
+                  {selectedNode.kind === 'public_bloc'
+                    ? 'TLO Public Witness Bloc'
+                    : selectedNode.kind}
                 </div>
                 <h3 className="font-display text-lg font-bold text-[#181715] mt-0.5">
                   {selectedNode.label}
@@ -648,6 +759,16 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                       className="px-3 py-1.5 text-xs font-medium bg-[#181715] text-[#FBF9F5] rounded inline-flex items-center gap-1 cursor-pointer"
                     >
                       Open Politician Profile <ArrowUpRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {selectedNode.kind !== 'public_bloc' && (
+                    <button
+                      type="button"
+                      onClick={() => handleFocusOnNode(selectedNode)}
+                      className="px-3 py-1.5 text-xs font-medium border border-[#C5BDB0] text-[#181715] hover:border-[#9A3412] rounded inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
+                      Center Graph Here
                     </button>
                   )}
                 </div>

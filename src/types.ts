@@ -358,16 +358,15 @@ export interface AlertEvent {
   isRead: boolean;
 }
 
-export type NetworkLayer = 'money' | 'lineage' | 'committee' | 'keyword' | 'public';
+export type NetworkLayer = 'sponsorship' | 'companion' | 'committee' | 'public';
 
 export interface NetworkNode {
   id: string;
-  kind: 'politician' | 'bill' | 'donor' | 'committee' | 'public_bloc';
+  kind: 'politician' | 'bill' | 'committee' | 'public_bloc';
   label: string;
   subtitle: string;
   party?: 'R' | 'D';
   chamber?: Chamber;
-  sector?: string;
   session?: string;
   weight: number;
   entityId: string;
@@ -386,11 +385,12 @@ export interface NetworkEdge {
 export interface NetworkGraph {
   nodes: NetworkNode[];
   edges: NetworkEdge[];
+  focusLabel: string;
+  totalMatchingBills: number;
   stats: {
-    moneyEdges: number;
-    lineageEdges: number;
+    sponsorshipEdges: number;
+    companionEdges: number;
     committeeEdges: number;
-    keywordEdges: number;
     publicEdges: number;
   };
 }
