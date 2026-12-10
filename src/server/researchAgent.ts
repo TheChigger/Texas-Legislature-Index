@@ -1,7 +1,8 @@
 import crypto from 'crypto';
-import { db, isProceduralCommittee } from './db.ts';
+import Database from 'better-sqlite3';
+import { db, DB_PATH, isProceduralCommittee } from './db.ts';
 import { formatFiscalDollars } from './fiscalParser.ts';
-import { getEntityPlatformAlignment, listPartyPlatforms } from './partyPlatforms.ts';
+import { listPartyPlatforms } from './partyPlatforms.ts';
 import type {
   BillOutcome,
   Chamber,
@@ -17,6 +18,8 @@ interface LlmConfig {
   modelsUrl: string;
   model: string;
   apiKey: string;
+  timeoutMs: number;
+  numCtx: number;
 }
 
 export function getLocalLlmConfig(): LlmConfig {
@@ -26,9 +29,36 @@ export function getLocalLlmConfig(): LlmConfig {
   const modelsUrl = baseUrl.endsWith('/chat/completions')
     ? baseUrl.replace(/\/chat\/completions$/, '/models')
     : `${baseUrl}/models`;
-  const model = (process.env.LOCAL_LLM_MODEL || 'qwen2.5:7b').trim();
+  const model = (process.env.LOCAL_LLM_MODEL || 'qwen3:14b').trim();
   const apiKey = (process.env.LOCAL_LLM_API_KEY || '').trim();
-  return { baseUrl, endpoint, modelsUrl, model, apiKey };
+  const parsedTimeout = Number(process.env.LOCAL_LLM_TIMEOUT_MS);
+  const timeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout >= 10000 ? parsedTimeout : 300000;
+  const parsedCtx = Number(process.env.LOCAL_LLM_NUM_CTX);
+  const numCtx = Number.isFinite(parsedCtx) && parsedCtx >= 4096 ? parsedCtx : 16384;
+  return { baseUrl, endpoint, modelsUrl, model, apiKey, timeoutMs, numCtx };
+}
+
+/**
+ * Removes <think>...</think> reasoning traces emitted by reasoning models (e.g. qwen3)
+ * so only the final grounded response is shown or parsed for inline tool calls.
+ */
+export function stripReasoningTags(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .trim();
+}
+
+let readonlyDbInstance: Database.Database | null = null;
+function getReadonlyDb(): Database.Database {
+  if (!readonlyDbInstance || !readonlyDbInstance.open) {
+    readonlyDbInstance = new Database(DB_PATH, { readonly: true });
+    readonlyDbInstance.pragma('query_only = ON');
+    readonlyDbInstance.pragma('busy_timeout = 5000');
+  }
+  return readonlyDbInstance;
 }
 
 export async function checkLocalLlmReachable(timeoutMs = 2800): Promise<{
@@ -625,6 +655,7 @@ function queryBillsMatchingText(
     session?: string;
     chamber?: string;
     stage?: string;
+    reportedOutOfCommittee?: boolean;
     author?: string;
     minInfluenceScore?: number;
     minBipartisanIndex?: number;
@@ -633,7 +664,7 @@ function queryBillsMatchingText(
 ): {
   rows: BillDbRow[];
   captionMatchIds: Set<string>;
-  matchMode: 'exact_metadata_fts' | 'expanded_metadata_fts' | 'all_filtered';
+  matchMode: 'exact_metadata_fts' | 'expanded_metadata_fts' | 'full_text_fts' | 'bill_number' | 'all_filtered';
 } {
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -645,9 +676,19 @@ function queryBillsMatchingText(
     conditions.push('LOWER(b.chamber) = LOWER(?)');
     params.push(filters.chamber);
   }
-  if (filters.stage) {
-    conditions.push('LOWER(b.stage) = LOWER(?)');
-    params.push(filters.stage);
+  if (filters.reportedOutOfCommittee) {
+    conditions.push(
+      `(b.stage IN ('Committee Reported', 'Engrossed', 'Enrolled', 'Signed', 'Vetoed') OR LOWER(b.committees_json) LIKE '%out of committee%')`
+    );
+  } else if (filters.stage) {
+    if (filters.stage.toLowerCase() === 'committee reported') {
+      conditions.push(
+        `(b.stage IN ('Committee Reported', 'Engrossed', 'Enrolled', 'Signed', 'Vetoed') OR LOWER(b.committees_json) LIKE '%out of committee%')`
+      );
+    } else {
+      conditions.push('LOWER(b.stage) = LOWER(?)');
+      params.push(filters.stage);
+    }
   }
   if (filters.author) {
     conditions.push(
@@ -676,16 +717,38 @@ function queryBillsMatchingText(
     return { rows, captionMatchIds: new Set<string>(), matchMode: 'all_filtered' };
   }
 
+  // 0. Direct bill number lookup (e.g. "HB 219", "SB 407", "90R-HB407")
+  const billNumMatch = trimmed.match(/^(?:(\d{2}[A-Z0-9])\s*[-\s]\s*)?(HB|SB|HJR|SJR|HCR|SCR)\s*0*(\d+)$/i);
+  if (billNumMatch) {
+    const numConds = [...conditions];
+    const numParams = [...params];
+    if (billNumMatch[1] && !filters.session) {
+      numConds.push('UPPER(b.session) = UPPER(?)');
+      numParams.push(billNumMatch[1]);
+    }
+    const normalizedBillNum = `${billNumMatch[2].toUpperCase()} ${parseInt(billNumMatch[3], 10)}`;
+    numConds.push('UPPER(b.bill_number) = UPPER(?)');
+    numParams.push(normalizedBillNum);
+    const rows = db
+      .prepare(
+        `SELECT b.* FROM bills b WHERE ${numConds.join(' AND ')} ORDER BY b.session DESC, b.influence_score DESC`
+      )
+      .all(...numParams) as BillDbRow[];
+    return {
+      rows,
+      captionMatchIds: new Set(rows.map((r) => r.id)),
+      matchMode: 'bill_number',
+    };
+  }
+
   const tokens = extractQueryTokens(trimmed);
   const coreTokens = tokens.filter((t) => !GENERIC_INTENT_MODIFIERS.has(t.toLowerCase()));
   const exp = findPolicyExpansion(trimmed) || (coreTokens.length > 0 ? findPolicyExpansion(coreTokens.join(' ')) : null);
 
-  // 1. If a curated domain expansion matches (e.g. "AI regulation" -> artificial intelligence + word-bounded AI,
-  // or "autonomous driving" -> autonomous/automated vehicle phrases), run column-restricted FTS5 across
-  // title/summary/subjects (excluding full_text and statute_codes) AND verify with word-boundary regex.
-  if (exp) {
+  // 1. Curated domain expansion
+  if (exp && metadataOnly) {
     const combinedTerms = Array.from(new Set([...exp.billTerms]));
-    const ftsExpanded = buildOrFtsFromTerms(combinedTerms, metadataOnly);
+    const ftsExpanded = buildOrFtsFromTerms(combinedTerms, true);
     if (ftsExpanded) {
       try {
         const whereSql = conditions.length ? `AND ${conditions.join(' AND ')}` : '';
@@ -698,35 +761,46 @@ function queryBillsMatchingText(
              ORDER BY b.influence_score DESC, b.last_action_date DESC`
           )
           .all(ftsExpanded, ...params) as BillDbRow[];
-        const verified = metadataOnly
-          ? rawRows.filter((r) => billMetadataContainsAnyPhrase(r, combinedTerms))
-          : rawRows;
-        const captionMatchIds = new Set(
-          verified.filter((r) => billCaptionContainsAnyPhrase(r, combinedTerms)).map((r) => r.id)
-        );
-        return { rows: verified, captionMatchIds, matchMode: 'expanded_metadata_fts' };
+        const verified = rawRows.filter((r) => billMetadataContainsAnyPhrase(r, combinedTerms));
+        if (verified.length > 0) {
+          const captionMatchIds = new Set(
+            verified.filter((r) => billCaptionContainsAnyPhrase(r, combinedTerms)).map((r) => r.id)
+          );
+          return { rows: verified, captionMatchIds, matchMode: 'expanded_metadata_fts' };
+        }
       } catch {
-        // Fall through to exact FTS below
+        // Fall through
       }
     }
   }
 
-  const runFtsForTokens = (toks: string[]): { rows: BillDbRow[]; captionMatchIds: Set<string> } => {
+  const runFtsForTokens = (
+    toks: string[],
+    restrictMetadata: boolean,
+    joinWithOr = false
+  ): { rows: BillDbRow[]; captionMatchIds: Set<string> } => {
     if (toks.length === 0) return { rows: [], captionMatchIds: new Set() };
-    const ftsExpr = buildFtsFromNaturalText(toks.join(' '), metadataOnly);
+    const ftsExpr = joinWithOr
+      ? buildOrFtsFromTerms(toks, restrictMetadata)
+      : buildFtsFromNaturalText(toks.join(' '), restrictMetadata);
     if (!ftsExpr) return { rows: [], captionMatchIds: new Set() };
     try {
       const whereSql = conditions.length ? `AND ${conditions.join(' AND ')}` : '';
+      const limitClause = restrictMetadata ? '' : 'LIMIT 400';
       const rawRows = db
         .prepare(
           `SELECT b.*
            FROM bills_fts
            JOIN bills b ON b.id = bills_fts.bill_id
            WHERE bills_fts MATCH ? ${whereSql}
-           ORDER BY b.influence_score DESC, b.last_action_date DESC`
+           ORDER BY bm25(bills_fts) ASC, b.influence_score DESC
+           ${limitClause}`
         )
         .all(ftsExpr, ...params) as BillDbRow[];
-      const verified = metadataOnly ? rawRows.filter((r) => billMetadataContainsTokens(r, toks)) : rawRows;
+      const verified =
+        restrictMetadata && !joinWithOr
+          ? rawRows.filter((r) => billMetadataContainsTokens(r, toks))
+          : rawRows;
       const captionMatchIds = new Set(
         verified.filter((r) => billCaptionContainsTokens(r, toks)).map((r) => r.id)
       );
@@ -736,41 +810,50 @@ function queryBillsMatchingText(
     }
   };
 
-  // 2. Column-restricted FTS5 on all query tokens (strictly title/summary/subjects + word-boundary verified)
-  const exactRes = runFtsForTokens(tokens);
+  // 2. If full_text search was explicitly requested, search full_text FTS5 immediately
+  if (!metadataOnly) {
+    const ftExact = runFtsForTokens(tokens, false, false);
+    if (ftExact.rows.length > 0) {
+      return { rows: ftExact.rows, captionMatchIds: ftExact.captionMatchIds, matchMode: 'full_text_fts' };
+    }
+    if (coreTokens.length > 0 && coreTokens.length < tokens.length) {
+      const ftCore = runFtsForTokens(coreTokens, false, false);
+      if (ftCore.rows.length > 0) {
+        return { rows: ftCore.rows, captionMatchIds: ftCore.captionMatchIds, matchMode: 'full_text_fts' };
+      }
+    }
+    if (tokens.length > 1) {
+      const ftOr = runFtsForTokens(coreTokens.length > 0 ? coreTokens : tokens, false, true);
+      if (ftOr.rows.length > 0) {
+        return { rows: ftOr.rows, captionMatchIds: ftOr.captionMatchIds, matchMode: 'full_text_fts' };
+      }
+    }
+  }
+
+  // 3. Column-restricted FTS5 on all query tokens (strict metadata)
+  const exactRes = runFtsForTokens(tokens, true, false);
   if (exactRes.rows.length > 0) {
     return { rows: exactRes.rows, captionMatchIds: exactRes.captionMatchIds, matchMode: 'exact_metadata_fts' };
   }
 
-  // 3. If generic intent modifiers (e.g. "regulation", "laws", "rules") caused 0 hits on strict AND,
-  // retry with just the substantive subject tokens (still strictly metadata + word-boundary verified)
+  // 4. Retry with substantive subject tokens on metadata
   if (coreTokens.length > 0 && coreTokens.length < tokens.length) {
-    const coreRes = runFtsForTokens(coreTokens);
+    const coreRes = runFtsForTokens(coreTokens, true, false);
     if (coreRes.rows.length > 0) {
       return { rows: coreRes.rows, captionMatchIds: coreRes.captionMatchIds, matchMode: 'exact_metadata_fts' };
     }
   }
 
-  // 4. Safe metadata-only LIKE fallback ONLY for phrases >= 4 chars (never short tokens like "AI"),
-  // strictly verified with word-boundary matching on title/summary/subjects (excludes statute_codes & full_text)
-  if (trimmed.length >= 4 && tokens.every((t) => t.length >= 4)) {
-    const likeExpr = metadataOnly
-      ? `(LOWER(b.title) LIKE LOWER(?) OR LOWER(b.summary) LIKE LOWER(?) OR LOWER(b.subjects_json) LIKE LOWER(?))`
-      : `(LOWER(b.title) LIKE LOWER(?) OR LOWER(b.summary) LIKE LOWER(?) OR LOWER(b.subjects_json) LIKE LOWER(?) OR LOWER(b.full_text) LIKE LOWER(?))`;
-    const likeCond = [...conditions, likeExpr];
-    const pat = `%${trimmed}%`;
-    const likeParams = metadataOnly ? [pat, pat, pat] : [pat, pat, pat, pat];
-    const rows = db
-      .prepare(
-        `SELECT b.* FROM bills b WHERE ${likeCond.join(' AND ')} ORDER BY b.influence_score DESC, b.last_action_date DESC`
-      )
-      .all(...params, ...likeParams) as BillDbRow[];
-    const verified = metadataOnly ? rows.filter((r) => billMetadataContainsTokens(r, tokens)) : rows;
-    if (verified.length > 0) {
-      const captionMatchIds = new Set(
-        verified.filter((r) => billCaptionContainsTokens(r, tokens)).map((r) => r.id)
-      );
-      return { rows: verified, captionMatchIds, matchMode: 'exact_metadata_fts' };
+  // 5. Automatic fallback to full_text FTS5 (AND, then BM25 OR) so natural-language queries
+  //    never falsely report "0 bills" when the phrase lives in bill text or uses slightly different wording.
+  const ftFallback = runFtsForTokens(coreTokens.length > 0 ? coreTokens : tokens, false, false);
+  if (ftFallback.rows.length > 0) {
+    return { rows: ftFallback.rows, captionMatchIds: ftFallback.captionMatchIds, matchMode: 'full_text_fts' };
+  }
+  if ((coreTokens.length > 0 ? coreTokens : tokens).length > 1) {
+    const ftOrFallback = runFtsForTokens(coreTokens.length > 0 ? coreTokens : tokens, false, true);
+    if (ftOrFallback.rows.length > 0) {
+      return { rows: ftOrFallback.rows, captionMatchIds: ftOrFallback.captionMatchIds, matchMode: 'full_text_fts' };
     }
   }
 
@@ -785,6 +868,8 @@ function toolSearchAndCountBills(
     outcome?: string;
     disposition?: string;
     stage?: string;
+    reportedOutOfCommittee?: boolean;
+    searchFullText?: boolean;
     author?: string;
     minInfluenceScore?: number;
     minBipartisanIndex?: number;
@@ -799,6 +884,8 @@ function toolSearchAndCountBills(
   const outcomeFilter = safeStr(args.outcome).trim().toLowerCase();
   const dispositionFilter = safeStr(args.disposition).trim().toLowerCase().replace(/_/g, ' ');
   const stage = safeStr(args.stage).trim();
+  const reportedOutOfCommittee = Boolean(args.reportedOutOfCommittee);
+  const searchFullText = Boolean(args.searchFullText);
   const author = safeStr(args.author).trim();
   const minInfluenceScore =
     args.minInfluenceScore !== undefined && args.minInfluenceScore !== null && args.minInfluenceScore !== ('' as unknown)
@@ -815,10 +902,11 @@ function toolSearchAndCountBills(
     session: session || undefined,
     chamber: chamber || undefined,
     stage: stage || undefined,
+    reportedOutOfCommittee,
     author: author || undefined,
     minInfluenceScore: Number.isFinite(minInfluenceScore) ? minInfluenceScore : undefined,
     minBipartisanIndex: Number.isFinite(minBipartisanIndex) ? minBipartisanIndex : undefined,
-    includeFullText: false,
+    includeFullText: searchFullText,
   });
 
   const enriched = rawRows.map((row) => {
@@ -962,44 +1050,39 @@ function toolSearchAndCountBills(
     };
   });
 
-  // Compute BOTH the session-scoped total (when session is specified) AND the overall archive total
   const totalBillsInScope = session
     ? (db.prepare(`SELECT COUNT(*) AS c FROM bills WHERE UPPER(session) = UPPER(?)`).get(session) as { c: number }).c
     : (db.prepare(`SELECT COUNT(*) AS c FROM bills`).get() as { c: number }).c;
-  const totalBillsAllSessions = (db.prepare(`SELECT COUNT(*) AS c FROM bills`).get() as { c: number }).c;
 
   const isUpcomingSession = session ? parseInt(session, 10) >= 90 : false;
   const captionMatchesCount = query ? filtered.filter((e) => e.isCaptionMatch).length : filtered.length;
 
   const payload = {
     query: query || '(all bills matching filters)',
-    searchColumns: 'title, subjects, non-placeholder summary (excludes full_text and statute_codes)',
     matchMode,
-    ...(query ? { captionMatchesCount, subjectOnlyMatchesCount: filtered.length - captionMatchesCount } : {}),
+    scope: session || 'ALL SESSIONS',
+    matchedBillsCount: filtered.length,
+    totalMatches: filtered.length,
+    uniquePrimaryAuthorsInMatches: authorCounts.size,
+    totalBillsInScope,
+    ...(query ? { captionMatchesCount } : {}),
     filters: {
       session: session || 'ALL SESSIONS',
       chamber: chamber || 'ALL',
       outcome: outcomeFilter || 'ALL',
       disposition: dispositionFilter || 'ALL',
-      stage: stage || 'ALL',
-      minInfluenceScore: Number.isFinite(minInfluenceScore) ? minInfluenceScore : null,
-      minBipartisanIndex: Number.isFinite(minBipartisanIndex) ? minBipartisanIndex : null,
+      stage: reportedOutOfCommittee ? 'Reported Out of Committee (Cumulative)' : stage || 'ALL',
+      searchFullText: searchFullText || matchMode === 'full_text_fts',
       sortBy,
     },
-    totalMatches: filtered.length,
-    totalBillsInScope,
-    totalBillsAllSessions,
     ...(isUpcomingSession
       ? {
-          sessionNote: `${session} is the upcoming/active 90th Legislature (pre-filing/in-progress). Bills in ${session} have outcome "Active" and have not died at sine die.`,
+          sessionNote: `${session} is the active 90th Legislature (pre-filing/in-progress). Bills in ${session} are Active.`,
         }
       : {}),
     bySession: Array.from(bySessionMap.values()).sort((a, b) => b.session.localeCompare(a.session)),
     byChamber,
     byOutcome,
-    byDisposition: Object.fromEntries(
-      Array.from(byDisposition.entries()).sort((a, b) => b[1] - a[1])
-    ),
     topAuthors: Array.from(authorCounts.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 8)
@@ -1756,8 +1839,6 @@ function toolGetBillDetails(
     )
     .all(row.id);
 
-  const platformAlignment = getEntityPlatformAlignment('bill', row.id);
-
   return {
     payload: {
       found: true,
@@ -1786,24 +1867,6 @@ function toolGetBillDetails(
           versionLabel: safeStr(row.fiscal_note_version),
           summary: safeStr(row.fiscal_summary),
         },
-        platformAlignment: platformAlignment
-          ? {
-              transformedWordscore: platformAlignment.transformedWordscore,
-              rawWordscore: platformAlignment.rawWordscore,
-              standardError: platformAlignment.standardError,
-              overlapPct: platformAlignment.overlapPct,
-              confidenceTier: platformAlignment.confidenceTier,
-              topDemTerms: platformAlignment.topDemTerms.slice(0, 4).map((t) => t.term),
-              topRepTerms: platformAlignment.topRepTerms.slice(0, 4).map((t) => t.term),
-              matchedPlanks: platformAlignment.matchedPlanks.map((p) => ({
-                party: p.party,
-                year: p.year,
-                plankNumber: p.plankNumber,
-                heading: p.heading,
-                chapter: p.chapter,
-              })),
-            }
-          : null,
       },
       amendments,
       witnessSummary,
@@ -2149,6 +2212,104 @@ function toolSearchPartyPlatforms(
   };
 }
 
+const FORBIDDEN_SQL_RE =
+  /\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\b/i;
+
+function toolRunReadonlySql(
+  args: { sql?: string; purpose?: string },
+  ctx: AgentExecutionContext
+): { payload: Record<string, unknown>; summary: string; resultCount: number } {
+  const rawSql = safeStr(args.sql).trim();
+  if (!rawSql) {
+    return {
+      payload: { error: 'Provide a SELECT or WITH SQL query.' },
+      summary: 'SQL error: empty query',
+      resultCount: 0,
+    };
+  }
+
+  // Strip SQL comments and trailing semicolon
+  const cleaned = rawSql
+    .replace(/--[^\n]*/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .trim()
+    .replace(/;+\s*$/, '');
+
+  // Strip single-quoted string literals before checking for semicolons or forbidden keywords
+  // so text searches like LIKE '%replace%' or LIKE '%create%' are not falsely rejected.
+  const withoutStrings = cleaned.replace(/'(?:''|[^'])*'/g, "''");
+
+  if (withoutStrings.includes(';')) {
+    return {
+      payload: { error: 'Only a single SELECT statement is allowed.' },
+      summary: 'SQL rejected: multiple statements',
+      resultCount: 0,
+    };
+  }
+  if (!/^(?:SELECT|WITH)\b/i.test(withoutStrings)) {
+    return {
+      payload: { error: 'Only read-only SELECT / WITH queries are permitted.' },
+      summary: 'SQL rejected: non-SELECT query',
+      resultCount: 0,
+    };
+  }
+  if (FORBIDDEN_SQL_RE.test(withoutStrings)) {
+    return {
+      payload: { error: 'Query contains forbidden write/DDL/PRAGMA keywords.' },
+      summary: 'SQL rejected: forbidden keyword',
+      resultCount: 0,
+    };
+  }
+
+  try {
+    const roDb = getReadonlyDb();
+    const stmt = roDb.prepare(cleaned);
+    const maxRows = 60;
+    const rawRows: Array<Record<string, unknown>> = [];
+    let truncated = false;
+    for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
+      if (rawRows.length >= maxRows) {
+        truncated = true;
+        break;
+      }
+      rawRows.push(row);
+    }
+    const rows = rawRows.map((r) => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(r)) {
+        if (typeof v === 'string' && v.length > 350) {
+          out[k] = `${v.slice(0, 347)}…`;
+        } else {
+          out[k] = v;
+        }
+      }
+      if (typeof r.id === 'string' && typeof r.bill_number === 'string' && typeof r.session === 'string') {
+        const fullRow = db.prepare(`SELECT * FROM bills WHERE id = ?`).get(r.id) as BillDbRow | undefined;
+        if (fullRow) registerBillCitation(ctx, fullRow);
+      }
+      return out;
+    });
+
+    return {
+      payload: {
+        sql: cleaned,
+        shownRows: rows.length,
+        truncated,
+        rows,
+      },
+      summary: `SQL returned ${rows.length}${truncated ? '+' : ''} row${rows.length === 1 && !truncated ? '' : 's'}${args.purpose ? ` (${args.purpose})` : ''}`,
+      resultCount: rows.length,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'SQL execution error';
+    return {
+      payload: { sql: cleaned, error: msg },
+      summary: `SQL error: ${msg.slice(0, 80)}`,
+      resultCount: 0,
+    };
+  }
+}
+
 const OPENAI_TOOLS = [
   {
     type: 'function',
@@ -2173,14 +2334,14 @@ const OPENAI_TOOLS = [
     function: {
       name: 'search_and_count_bills',
       description:
-        'Search, filter, sort, and count bills in the local Texas Capitol SQLite/FTS5 archive (searching title, summary, subjects, and statute_codes — NOT full_text). Supports filtering by topic, session, chamber, outcome, disposition (e.g. "died in committee"), stage, author, minInfluenceScore, minBipartisanIndex, and sorting by influence, bipartisan, or influence_and_bipartisan. Returns exact counts in-scope plus bipartisanIndex and influenceScore on every bill.',
+        'Search, filter, sort, and count bills in the local Texas Capitol SQLite/FTS5 archive. Supports bill numbers (e.g. "HB 219"), topic keywords (searches metadata and automatically falls back to full_text), session, chamber, outcome, disposition, stage, reportedOutOfCommittee (cumulative: includes Committee Reported, Engrossed, Enrolled, Signed, Vetoed), searchFullText (set true when asked for words/phrases inside bill text), author, and sorting.',
       parameters: {
         type: 'object',
         properties: {
           query: {
             type: 'string',
             description:
-              'Topic keywords (e.g., "autonomous driving", "medicaid", "school finance"). Leave empty when filtering strictly by metrics/outcomes like bipartisan index, influence score, or died in committee.',
+              'Topic keywords or bill number (e.g., "confederate", "HB 219", "school finance"). Leave empty when filtering strictly by session/author/metrics.',
           },
           session: {
             type: 'string',
@@ -2197,6 +2358,14 @@ const OPENAI_TOOLS = [
           stage: {
             type: 'string',
             description: 'Optional legislative stage (Pre-Filed, Filed, Committee Hearing, Committee Reported, Engrossed, Enrolled, Signed, Vetoed, Stalled).',
+          },
+          reportedOutOfCommittee: {
+            type: 'boolean',
+            description: 'Set true when the user asks for bills that made it / were reported out of committee (includes bills that later passed or were vetoed).',
+          },
+          searchFullText: {
+            type: 'boolean',
+            description: 'Set true when searching for words, phrases, or statutory sections inside bill full_text (not just captions).',
           },
           author: { type: 'string', description: 'Optional author surname or name.' },
           minInfluenceScore: {
@@ -2341,7 +2510,7 @@ const OPENAI_TOOLS = [
     function: {
       name: 'search_party_platforms',
       description:
-        'Search indexed 2026 Texas Democratic and Republican party platform planks, MARPOR RILE ideological scores, Texas policy domain salience, and Wordscores vocabulary alignment of Texas bills.',
+        'Search indexed 2026 Texas Democratic and Republican party platform planks and Texas policy domains.',
       parameters: {
         type: 'object',
         properties: {
@@ -2350,6 +2519,28 @@ const OPENAI_TOOLS = [
           domain: { type: 'string', description: 'Optional Texas policy domain (e.g., "Public Education", "Energy", "Taxes", "Healthcare").' },
           limit: { type: 'number', description: 'Max planks to return (default 10).' },
         },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_readonly_sql',
+      description:
+        'Run a read-only SQLite SELECT query directly against the local Texas Capitol database for exact counts, distinct counts, aggregations, groupings, min/max ranges, or custom full-text FTS5 joins. Key tables: bills(id, session, bill_number, chamber, title, stage, status, primary_author, coauthors_json, committees_json, subjects_json, statute_codes, filed_date, last_action, last_action_date, influence_score, bipartisan_index, amendment_count, action_count, fiscal_status, biennial_gr_impact, five_year_gr_impact, full_text), bills_fts(bill_id, session, bill_number, title, summary, subjects, statute_codes, primary_author, full_text), amendments(id, bill_id, version_code, version_label, sponsor, filed_date, disposition), bill_actions(id, bill_id, action_date, action_number, description), bill_documents(id, bill_id, doc_type, version_label, title, summary), bill_links(id, source_bill_id, target_bill_id, link_type), witness_registrations(id, bill_id, chamber, committee_name, witness_name, affiliation, is_citizen_self, position, testified), politicians(id, name, short_name, chamber, district, party, leadership_role, bills_authored, bills_passed), statute_sections(id, code, code_name, chapter, section_number, section_title), agency_rules(id, issue_date, action_type, agency_name, tac_citation, title), party_platforms(id, party, year, title, plank_count), platform_planks(id, platform_id, party, year, chapter, plank_number, heading, body, texas_domain). Always add LIMIT <= 60 when returning rows.',
+      parameters: {
+        type: 'object',
+        properties: {
+          sql: {
+            type: 'string',
+            description: 'A single read-only SQLite SELECT or WITH query.',
+          },
+          purpose: {
+            type: 'string',
+            description: 'Short label explaining what this query calculates.',
+          },
+        },
+        required: ['sql'],
       },
     },
   },
@@ -2392,6 +2583,9 @@ function executeTool(
     case 'search_party_platforms':
       res = toolSearchPartyPlatforms(args as Parameters<typeof toolSearchPartyPlatforms>[0], ctx);
       break;
+    case 'run_readonly_sql':
+      res = toolRunReadonlySql(args as { sql?: string; purpose?: string }, ctx);
+      break;
     default:
       res = {
         payload: { error: `Unknown tool: ${name}` },
@@ -2412,6 +2606,23 @@ function executeTool(
   return res.payload;
 }
 
+export function runResearchTool(
+  name: string,
+  args: Record<string, unknown>
+): { payload: Record<string, unknown>; traces: ResearchToolTrace[]; citedBills: ResearchCitedBill[] } {
+  const ctx: AgentExecutionContext = {
+    citedBillsMap: new Map(),
+    citedPoliticiansMap: new Map(),
+    traces: [],
+  };
+  const payload = executeTool(name, args, ctx);
+  return {
+    payload,
+    traces: ctx.traces,
+    citedBills: Array.from(ctx.citedBillsMap.values()),
+  };
+}
+
 // ============================================================================
 // DETERMINISTIC QUERY PLANNER & GUARDRAILS
 // ============================================================================
@@ -2420,8 +2631,15 @@ function detectSessionFromQuestion(question: string, sessionScope: string): stri
   // Match explicit session codes like 89R, 90R, 891, 89-1, 88-2
   const codeMatch = question.match(/\b(\d{2}(?:[Rr]|[-_]?[1-4]))\b/);
   if (codeMatch) return normalizeSessionCode(codeMatch[1]);
-  // Match ordinal legislature mentions like "89th legislature", "90th session"
-  const ordMatch = question.match(/\b(\d{2})(?:st|nd|rd|th)\s+(?:texas\s+)?(?:legislature|session)\b/i);
+  // Match called/special sessions like "89th 1st called" or "88th 2nd special"
+  const calledMatch = question.match(
+    /\b(\d{2})(?:st|nd|rd|th)\s+(?:texas\s+)?(?:legislature\s+)?([1-4])(?:st|nd|rd|th)?\s+(?:called|special)\b/i
+  );
+  if (calledMatch) return `${calledMatch[1]}${calledMatch[2]}`;
+  // Match ordinal legislature/regular session mentions like "90th Regular Session", "89th legislature", "90th session"
+  const ordMatch = question.match(
+    /\b(\d{2})(?:st|nd|rd|th)\s+(?:texas\s+)?(?:regular\s+)?(?:legislature|session)\b/i
+  );
   if (ordMatch) return `${ordMatch[1]}R`;
   if (sessionScope) return normalizeSessionCode(sessionScope);
   return undefined;
@@ -2815,10 +3033,11 @@ function runDeterministicPlan(
 }
 
 function parseInlineToolCalls(content: string): Array<{ name: string; arguments: Record<string, unknown> }> {
+  const cleaned = stripReasoningTags(content);
   const results: Array<{ name: string; arguments: Record<string, unknown> }> = [];
   const regex = /<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/gi;
   let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
+  while ((match = regex.exec(cleaned)) !== null) {
     try {
       const parsed = JSON.parse(match[1]) as { name?: string; arguments?: Record<string, unknown> };
       if (parsed.name) {
@@ -2848,14 +3067,14 @@ You have read-only tools connected directly to the user's live SQLite + FTS5 Tex
 
 STRICT ACCURACY & GROUNDING RULES:
 1. ALWAYS call the appropriate tools before answering. NEVER invent counts, percentages, bill numbers, committee stats, or legislator names.
-2. NEVER default to a specific session (like 89R) unless the user explicitly named a session OR an [Active Session Filter] header is present. When no session is specified, OMIT the session parameter so you search ALL indexed sessions, and report counts across all sessions (or broken down by session).
-3. RESPECT EVERY CRITERION in the user's question. If the user asks for multiple criteria (e.g., BOTH high influence score AND high bipartisan index), pass minInfluenceScore / minBipartisanIndex / sortBy="influence_and_bipartisan" and verify in the returned JSON that EVERY bill you cite actually meets ALL requested criteria. Do NOT silently drop a criterion or substitute passed/enacted status for bipartisan index. For "high bipartisan" without an explicit number, use minBipartisanIndex around 0.35 (not 0.7+) since 0.40-0.60 is already strongly bipartisan in Texas.
-4. For committee passage rates, bottlenecks, or referrals, ALWAYS call get_committee_stats — never estimate or fabricate committee rates from keyword trends. Leave includeProcedural=false unless the user specifically asks about Calendars or procedural committees.
-5. For session-specific counts, ALWAYS cite totalBillsInScope for that session (NEVER confuse totalBillsAllSessions with a single session's count!).
-6. Note that 90R is the upcoming/active 90th Legislature; bills in 90R are "Active" and have not died at sine die.
-7. For bill cost, LBB fiscal notes, or state budget impact questions, use search_and_count_bills(sortBy="cost") or get_bill_details and report exact LBB 2-Year General Revenue, All Funds, and FTE figures (negative dollar figures represent net cost/outlay to General Revenue).
-8. For Texas state agency rule changes, Texas Register weekly notices, TAC citations, or rules implementing a specific bill, call search_agency_rules.
-9. Present crisp, structured answers using concise markdown headings and bullet points with exact numbers, bill numbers, fiscal impacts, TAC citations, and legislator names.`;
+2. For exact analytical counts (e.g. distinct bill authors in a session, custom groupings, min/max ranges, witness counts by organization, or complex multi-condition queries), USE run_readonly_sql with clean SQLite SELECT / bills_fts MATCH queries!
+3. When searching for a word/phrase inside bill text (e.g. "word 'confederate'", "mentions X", "abolish/replace/repeal X"), pass searchFullText=true to search_and_count_bills OR query bills_fts via run_readonly_sql.
+4. When asked about bills "reported out of committee" or that "made it out of committee", pass reportedOutOfCommittee=true (or in SQL check stage IN ('Committee Reported','Engrossed','Enrolled','Signed','Vetoed') OR LOWER(committees_json) LIKE '%out of committee%') — NEVER filter solely on stage = 'Committee Reported' because passed/signed bills advance to later stages.
+5. When asked if a specific bill (e.g. "HB 219") has precedent from prior sessions, FIRST call get_bill_details to learn its title and amended statute sections, THEN search across prior sessions for those statute sections/topics.
+6. NEVER default to a specific session (like 89R) unless the user explicitly named a session OR an [Active Session Filter] header is present.
+7. If a search returns 0 results, broaden your terms or query bills_fts via run_readonly_sql before concluding nothing exists.
+8. Double-check every number in your final answer against matchedBillsCount / SQL rows returned — NEVER confuse totalBillsInScope with matchedBillsCount or unique author counts.
+9. Present crisp, factual markdown with exact figures, bill numbers, LBB fiscal impacts, and legislator names.`;
 
 const SYNTHESIS_SYSTEM_PROMPT = `You are a Texas legislative research analyst. You are given verified JSON evidence from direct SQLite database queries.
 
@@ -2877,6 +3096,12 @@ export async function runResearchAgent(input: {
     /\b0?\.\d+\b/.test(question) || /\b\d{1,2}\s*%/.test(question);
   const userAskedProceduralCommittee =
     /\b(calendar|calendars|procedural|administration|rules\s*(?:&|and)\s*resolutions)\b/i.test(question);
+  const userAskedFullTextWord =
+    /\b(word|words|phrase|mention|mentions|mentioning|contain|contains|containing|text|abolish|replace|repeal)\b/i.test(
+      question
+    );
+  const userAskedOutOfCommittee =
+    /\b(?:reported|made\s+it|cleared|passed|voted)\s+out\s+of\s+com+it+ee\b/i.test(question);
   const cfg = getLocalLlmConfig();
   const ctx: AgentExecutionContext = {
     citedBillsMap: new Map(),
@@ -2885,9 +3110,6 @@ export async function runResearchAgent(input: {
   };
 
   // Code-level guardrails:
-  // 1) Prevent 7B models from hallucinating session="89R" when neither the user nor UI filter requested a session
-  // 2) Clamp overly strict unrequested bipartisan thresholds (e.g. LLM guessing 0.7) down to 0.35 so 0.4-0.6 bills qualify
-  // 3) Exclude procedural committees (House Calendars) by default unless the user explicitly asked about them
   const sanitizeToolArgs = (name: string, rawArgs: Record<string, unknown>): Record<string, unknown> => {
     const args = { ...rawArgs };
     if (
@@ -2900,6 +3122,12 @@ export async function runResearchAgent(input: {
       }
     }
     if (name === 'search_and_count_bills') {
+      if (userAskedFullTextWord && args.query && args.searchFullText === undefined) {
+        args.searchFullText = true;
+      }
+      if (userAskedOutOfCommittee && args.reportedOutOfCommittee === undefined) {
+        args.reportedOutOfCommittee = true;
+      }
       if (
         !userSpecifiedBipartisanCutoff &&
         args.minBipartisanIndex !== undefined &&
@@ -2943,16 +3171,17 @@ export async function runResearchAgent(input: {
 
       let toolCallingUnsupported = false;
 
-      for (let step = 0; step < 5; step++) {
+      for (let step = 0; step < 6; step++) {
         const llmRes = await fetch(cfg.endpoint, {
           method: 'POST',
           headers,
-          signal: AbortSignal.timeout(75000),
+          signal: AbortSignal.timeout(cfg.timeoutMs),
           body: JSON.stringify({
             model: cfg.model,
             temperature: 0.1,
             tools: OPENAI_TOOLS,
             tool_choice: 'auto',
+            options: { num_ctx: cfg.numCtx },
             messages,
           }),
         });
@@ -3049,7 +3278,7 @@ export async function runResearchAgent(input: {
           break;
         }
 
-        answer = (msg.content || '').trim();
+        answer = stripReasoningTags(msg.content || '');
         mode = 'llm_agent';
         break;
       }
@@ -3059,10 +3288,11 @@ export async function runResearchAgent(input: {
         const synthRes = await fetch(cfg.endpoint, {
           method: 'POST',
           headers,
-          signal: AbortSignal.timeout(75000),
+          signal: AbortSignal.timeout(cfg.timeoutMs),
           body: JSON.stringify({
             model: cfg.model,
             temperature: 0.1,
+            options: { num_ctx: cfg.numCtx },
             messages: [
               { role: 'system', content: SYNTHESIS_SYSTEM_PROMPT },
               {
@@ -3077,7 +3307,7 @@ export async function runResearchAgent(input: {
           const synthData = (await synthRes.json()) as {
             choices?: Array<{ message?: { content?: string } }>;
           };
-          const synthText = synthData.choices?.[0]?.message?.content?.trim() || '';
+          const synthText = stripReasoningTags(synthData.choices?.[0]?.message?.content || '');
           if (synthText) {
             answer = synthText;
             mode = 'llm_grounded';

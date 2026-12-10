@@ -18,7 +18,7 @@ APP_DIR="${APP_DIR:-$DEFAULT_APP_DIR}"
 PORT="${PORT:-3089}"
 IMAGE="${IMAGE:-}"
 LOCAL_LLM_URL="${LOCAL_LLM_URL:-http://192.168.4.20:11434/v1/}"
-LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-qwen2.5:7b}"
+LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-qwen3:14b}"
 LOCAL_LLM_API_KEY="${LOCAL_LLM_API_KEY:-}"
 EXISTING_DB="${EXISTING_DB:-}"
 
@@ -91,7 +91,7 @@ services:
       CAPITOL_DB_PATH: /app/data/capitol_ledger.db
       SKIP_SEED_ON_EXISTING_DB: "true"
       LOCAL_LLM_URL: "${LOCAL_LLM_URL:-http://192.168.4.20:11434/v1/}"
-      LOCAL_LLM_MODEL: "${LOCAL_LLM_MODEL:-qwen2.5:7b}"
+      LOCAL_LLM_MODEL: "${LOCAL_LLM_MODEL:-qwen3:14b}"
       LOCAL_LLM_API_KEY: "${LOCAL_LLM_API_KEY:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"

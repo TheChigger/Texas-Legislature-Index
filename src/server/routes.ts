@@ -33,10 +33,12 @@ import {
 } from './statutes.ts';
 import {
   deleteResearchHistoryItem,
+  getLocalLlmConfig,
   listResearchHistory,
   runResearchAgent,
+  stripReasoningTags,
 } from './researchAgent.ts';
-import { backfillAllBillFiscalImpacts } from './fiscalParser.ts';
+import { backfillAllBillFiscalImpacts, formatFiscalDollars } from './fiscalParser.ts';
 import {
   getLatestTexRegSyncJob,
   parseTexasRegisterText,
@@ -2553,12 +2555,9 @@ apiRouter.post('/tlo/sync-cancel/:jobId', (req, res) => {
 
 // 11. Optional Secondary AI Brief via Local OpenAI-Compatible LLM (Ollama / llama.cpp / vLLM)
 apiRouter.post('/bills/:id/ai-brief', async (req, res) => {
-  const rawBaseUrl = (process.env.LOCAL_LLM_URL || 'http://192.168.4.20:11434/v1/').trim();
-  const baseUrl = rawBaseUrl.replace(/\/+$/, '');
-  const model = (process.env.LOCAL_LLM_MODEL || 'qwen2.5:7b').trim();
-  const apiKey = (process.env.LOCAL_LLM_API_KEY || '').trim();
+  const cfg = getLocalLlmConfig();
 
-  if (!baseUrl) {
+  if (!cfg.baseUrl) {
     return res.status(400).json({
       error: 'LOCAL_LLM_URL is not configured. Set LOCAL_LLM_URL and LOCAL_LLM_MODEL in your environment.',
     });
@@ -2571,43 +2570,82 @@ apiRouter.post('/bills/:id/ai-brief', async (req, res) => {
     .prepare(`SELECT version_label, disposition, summary FROM amendments WHERE bill_id = ? ORDER BY sort_order ASC`)
     .all(row.id) as Array<{ version_label: string; disposition: string; summary: string }>;
 
+  const docs = db
+    .prepare(
+      `SELECT doc_type, version_label, summary, substr(full_text, 1, 2200) AS excerpt
+       FROM bill_documents
+       WHERE bill_id = ? AND doc_type IN ('analysis', 'fiscal_note')
+       ORDER BY id DESC
+       LIMIT 4`
+    )
+    .all(row.id) as Array<{ doc_type: string; version_label: string; summary: string; excerpt: string }>;
+
+  const hasRedlineHtml = Boolean(row.full_text_html && row.full_text_html.trim().length > 0);
+  const billTextInput = hasRedlineHtml
+    ? safeStr(row.full_text_html).slice(0, 6000)
+    : safeStr(row.full_text).slice(0, 6000);
+
+  const fiscalDetails = row.fiscal_status
+    ? [
+        `LBB Fiscal Status: ${row.fiscal_status}`,
+        row.biennial_gr_impact != null ? `2-Yr GR: ${formatFiscalDollars(row.biennial_gr_impact)}` : '',
+        row.five_year_gr_impact != null ? `5-Yr GR: ${formatFiscalDollars(row.five_year_gr_impact)}` : '',
+        row.local_gov_impact ? `Local Gov: ${row.local_gov_impact}` : '',
+        row.fiscal_summary ? `Fiscal Summary: ${row.fiscal_summary}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ')
+    : '';
+
+  const analysisDocs = docs
+    .filter((d) => d.doc_type === 'analysis')
+    .slice(0, 1)
+    .map((d) => `Bill Analysis (${d.version_label}): ${d.excerpt || d.summary}`);
+
+  const fiscalDocs = docs
+    .filter((d) => d.doc_type === 'fiscal_note')
+    .slice(0, 1)
+    .map((d) => `LBB Fiscal Note (${d.version_label}): ${d.excerpt || d.summary}`);
+
   try {
     const prompt = [
-      `Summarize this Texas Legislature bill concisely in 3 bullet points (Policy Mechanism, Fiscal/Committee Posture, Amendment Evolution).`,
+      `Summarize this Texas Legislature bill concisely in 3 bullet points (Policy Mechanism & Exact Proposed Changes, Fiscal/Committee Posture, Amendment Evolution).`,
+      hasRedlineHtml
+        ? `NOTE: In the bill text below, <u>...</u> marks PROPOSED ADDITIONS to Texas law and <s>...</s> marks PROPOSED DELETIONS from current law. Distinguish clearly between what is being added vs. repealed/deleted.`
+        : `NOTE: In Texas bills, [bracketed text] marks deletions from current law. Distinguish clearly between existing law and proposed changes.`,
       `Bill: ${row.session} ${row.bill_number} — ${row.title}`,
       `Author: ${row.primary_author} | Stage: ${row.stage} | Status: ${row.status}`,
-      `Summary: ${row.summary}`,
-      `Excerpt: ${safeStr(row.full_text).slice(0, 2800)}`,
+      fiscalDetails,
+      ...analysisDocs,
+      ...fiscalDocs,
+      `Bill Text:\n${billTextInput}`,
       amendments.length
-        ? `Amendments: ${amendments.map((a) => `${a.version_label} (${a.disposition}): ${a.summary}`).join(' | ')}`
+        ? `Versions/Amendments: ${amendments.map((a) => `${a.version_label} (${a.disposition})`).join(' · ')}`
         : '',
     ]
       .filter(Boolean)
-      .join('\n');
+      .join('\n\n');
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (apiKey) {
-      headers.Authorization = `Bearer ${apiKey}`;
+    if (cfg.apiKey) {
+      headers.Authorization = `Bearer ${cfg.apiKey}`;
     }
 
-    const endpoint = baseUrl.endsWith('/chat/completions')
-      ? baseUrl
-      : `${baseUrl}/chat/completions`;
-
-    const llmRes = await fetch(endpoint, {
+    const llmRes = await fetch(cfg.endpoint, {
       method: 'POST',
       headers,
-      signal: AbortSignal.timeout(90000),
+      signal: AbortSignal.timeout(cfg.timeoutMs),
       body: JSON.stringify({
-        model,
+        model: cfg.model,
         temperature: 0.2,
+        options: { num_ctx: cfg.numCtx },
         messages: [
           {
             role: 'system',
             content:
-              'You are a neutral Texas legislative clerk. Provide an objective, concise 3-bullet policy brief grounded strictly in the provided statutory text.',
+              'You are a neutral Texas legislative clerk. Provide an objective, concise 3-bullet policy brief grounded strictly in the provided bill text, bill analysis, and LBB fiscal note.',
           },
           {
             role: 'user',
@@ -2620,17 +2658,17 @@ apiRouter.post('/bills/:id/ai-brief', async (req, res) => {
     if (!llmRes.ok) {
       const errBody = await llmRes.text().catch(() => '');
       return res.status(502).json({
-        error: `Local LLM (${model} at ${endpoint}) returned HTTP ${llmRes.status}${errBody ? `: ${errBody.slice(0, 240)}` : ''}`,
+        error: `Local LLM (${cfg.model} at ${cfg.endpoint}) returned HTTP ${llmRes.status}${errBody ? `: ${errBody.slice(0, 240)}` : ''}`,
       });
     }
 
     const data = (await llmRes.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    const brief = data.choices?.[0]?.message?.content?.trim() || '';
+    const brief = stripReasoningTags(data.choices?.[0]?.message?.content || '');
     if (!brief) {
       return res.status(502).json({
-        error: `Local LLM (${model}) returned an empty brief.`,
+        error: `Local LLM (${cfg.model}) returned an empty brief.`,
       });
     }
 
@@ -2642,14 +2680,14 @@ apiRouter.post('/bills/:id/ai-brief', async (req, res) => {
          brief = excluded.brief,
          model = excluded.model,
          updated_at = excluded.updated_at`
-    ).run(row.id, brief, model, updatedAt);
+    ).run(row.id, brief, cfg.model, updatedAt);
 
-    res.json({ brief, model, updatedAt });
+    res.json({ brief, model: cfg.model, updatedAt });
   } catch (err) {
     res.status(502).json({
       error:
         err instanceof Error
-          ? `Could not reach local LLM at ${baseUrl} (${model}): ${err.message}`
+          ? `Could not reach local LLM at ${cfg.baseUrl} (${cfg.model}): ${err.message}`
           : 'Local LLM brief generation failed',
     });
   }
