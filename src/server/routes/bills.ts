@@ -5,6 +5,7 @@ import {
   db,
   evaluateAlertRules,
   normalizeIsoDate,
+  parseExactFtsQuery,
   recomputeBillMetrics,
   refreshSessionCounts,
   syncAmendmentFts,
@@ -119,7 +120,8 @@ billsRouter.get('/bills', (req, res) => {
   };
 
   if (q) {
-    const safeFts = buildSafeFtsQuery(q);
+    const parsed = parseExactFtsQuery(q);
+    const safeFts = parsed.ftsQuery;
     if (safeFts) {
       try {
         const baseFromWhere = `
@@ -129,6 +131,56 @@ billsRouter.get('/bills', (req, res) => {
           ${where.length ? 'AND ' + where.join(' AND ') : ''}
         `;
         const baseParams: Array<string | number> = [safeFts, ...params];
+
+        if (parsed.needsPostFilter) {
+          // Post-verify quoted exact phrases & NOT exclusions against raw bill text so Porter stemming
+          // ("confederate" vs "confederation") never leaks false positives or cancels NOT clauses.
+          const candidateLimit = Math.max(limit * 4, 2500);
+          const candidateRows = db
+            .prepare(
+              `SELECT ${BILL_LIST_COLUMNS},
+                      b.full_text,
+                      (${BILL_OUTCOME_SQL}) AS computed_outcome,
+                      snippet(bills_fts, -1, '<mark class="fts-hit">', '</mark>', ' … ', 20) AS snippet,
+                      bm25(bills_fts) AS rank
+               ${baseFromWhere}
+               ORDER BY ${orderClause}
+               LIMIT ?`
+            )
+            .all(...baseParams, candidateLimit) as Array<RawBillRow & { computed_outcome: string }>;
+
+          const verified: Array<RawBillRow & { computed_outcome: string }> = [];
+          let passed = 0;
+          let failed = 0;
+          let vetoed = 0;
+          let active = 0;
+
+          for (const row of candidateRows) {
+            const haystack = `${row.bill_number} ${row.primary_author} ${row.title} ${row.summary} ${row.subjects_json} ${row.statute_codes} ${row.full_text ?? ''}`;
+            if (!parsed.matchesText(haystack)) continue;
+            if (row.computed_outcome === 'Passed') passed++;
+            else if (row.computed_outcome === 'Failed') failed++;
+            else if (row.computed_outcome === 'Vetoed') vetoed++;
+            else active++;
+
+            if (!outcomeFilter || row.computed_outcome === outcomeFilter) {
+              verified.push(row);
+            }
+          }
+
+          return res.json({
+            bills: verified.slice(0, limit).map(mapBillRow),
+            queryUsed: q,
+            outcomeSummary: {
+              passed,
+              failed,
+              vetoed,
+              active,
+              totalPrevious: passed + failed + vetoed,
+            },
+          });
+        }
+
         const outcomeSummary = runOutcomeSummarySql(baseFromWhere, baseParams);
 
         const listWhereExtra = outcomeFilter ? `AND (${BILL_OUTCOME_SQL}) = ?` : '';
@@ -144,6 +196,17 @@ billsRouter.get('/bills', (req, res) => {
              LIMIT ?`
           )
           .all(...listParams) as RawBillRow[];
+
+        // For unquoted relevance searches, gently promote exact whole-word hits above stemmed-only hits
+        if (sort === 'relevance' && parsed.positiveExactRegexes.length > 0 && rows.length > 1) {
+          rows.sort((a, b) => {
+            const hayA = `${a.title} ${a.summary} ${a.snippet ?? ''}`;
+            const hayB = `${b.title} ${b.summary} ${b.snippet ?? ''}`;
+            const exactA = parsed.positiveExactRegexes.every((re) => re.test(hayA)) ? 0 : 1;
+            const exactB = parsed.positiveExactRegexes.every((re) => re.test(hayB)) ? 0 : 1;
+            return exactA - exactB;
+          });
+        }
 
         return res.json({
           bills: rows.map(mapBillRow),

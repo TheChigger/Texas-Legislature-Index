@@ -1164,6 +1164,163 @@ export function buildSafeFtsQuery(raw: string): string {
   return tokens.join(' ');
 }
 
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildWholeWordRegex(term: string, isPrefix = false): RegExp {
+  const parts = term
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(escapeRegexLiteral);
+  const body = parts.join('\\s+');
+  return new RegExp(`\\b${body}${isPrefix ? '\\w*' : '\\b'}`, 'i');
+}
+
+export interface ParsedFtsQuery {
+  /** Safe FTS5 MATCH string (with NOT/- exclusions removed so Porter stemming doesn't cancel positive hits) */
+  ftsQuery: string;
+  /** True when quoted exact terms or NOT/- exclusions require post-verification against raw text */
+  needsPostFilter: boolean;
+  /** Positive exact-word regexes for ranking exact whole-word matches above stemmed-only matches */
+  positiveExactRegexes: RegExp[];
+  /** Returns true when haystack satisfies all exact quoted phrase & NOT exclusion rules */
+  matchesText: (haystack: string) => boolean;
+}
+
+/**
+ * Parses a user search query into a fast FTS5 candidate query PLUS exact whole-word
+ * verification for quoted terms ("confederate") and NOT/- exclusions (NOT confederation).
+ *
+ * Why: bills_fts uses `porter unicode61`, which stems both "confederate" and "confederation"
+ * to `confeder`. Moving exact quoted verification and NOT exclusions to a fast post-filter
+ * keeps normal unquoted search flexible while making quotes and NOT exact.
+ */
+export function parseExactFtsQuery(raw: string): ParsedFtsQuery {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      ftsQuery: '',
+      needsPostFilter: false,
+      positiveExactRegexes: [],
+      matchesText: () => true,
+    };
+  }
+
+  const ftsTokens: string[] = [];
+  const orBranches: Array<Array<{ regex: RegExp; exact: boolean }>> = [[]];
+  const excludedRegexes: RegExp[] = [];
+  const positiveExactRegexes: RegExp[] = [];
+  let hasQuotedExact = false;
+
+  // Match: -"quoted", "quoted", -word, or word
+  const tokenRe = /(-?"[^"]+")|(\S+)/g;
+  let match: RegExpExecArray | null;
+  let nextNegated = false;
+
+  while ((match = tokenRe.exec(trimmed)) !== null) {
+    const rawTok = match[1] ?? match[2] ?? '';
+    if (!rawTok) continue;
+
+    if (rawTok === 'NOT') {
+      nextNegated = true;
+      continue;
+    }
+    if (rawTok === 'AND') {
+      nextNegated = false;
+      if (ftsTokens.length > 0 && ftsTokens[ftsTokens.length - 1] !== 'AND' && ftsTokens[ftsTokens.length - 1] !== 'OR') {
+        ftsTokens.push('AND');
+      }
+      continue;
+    }
+    if (rawTok === 'OR') {
+      nextNegated = false;
+      if (ftsTokens.length > 0 && ftsTokens[ftsTokens.length - 1] !== 'AND' && ftsTokens[ftsTokens.length - 1] !== 'OR') {
+        ftsTokens.push('OR');
+      }
+      if (orBranches[orBranches.length - 1].length > 0) {
+        orBranches.push([]);
+      }
+      continue;
+    }
+
+    const startsWithMinus = rawTok.startsWith('-') && rawTok.length > 1;
+    const isNegated = nextNegated || startsWithMinus;
+    nextNegated = false;
+
+    const body = startsWithMinus ? rawTok.slice(1) : rawTok;
+    const isQuoted = body.startsWith('"') && body.endsWith('"') && body.length >= 2;
+
+    if (isQuoted) {
+      const phrase = body.slice(1, -1).replace(/"/g, '').trim();
+      if (!phrase) continue;
+      const re = buildWholeWordRegex(phrase, false);
+      if (isNegated) {
+        excludedRegexes.push(re);
+      } else {
+        hasQuotedExact = true;
+        ftsTokens.push(`"${phrase}"`);
+        orBranches[orBranches.length - 1].push({ regex: re, exact: true });
+        positiveExactRegexes.push(re);
+      }
+    } else {
+      const hasStar = body.endsWith('*');
+      const cleaned = body.replace(/[^\w\d_-]/g, '').replace(/-/g, ' ').trim();
+      if (!cleaned) continue;
+      if (isNegated) {
+        excludedRegexes.push(buildWholeWordRegex(cleaned, hasStar));
+      } else {
+        if (cleaned.includes(' ')) {
+          ftsTokens.push(`"${cleaned}"`);
+        } else {
+          ftsTokens.push(hasStar ? `${cleaned}*` : cleaned);
+        }
+        const re = buildWholeWordRegex(cleaned, hasStar);
+        orBranches[orBranches.length - 1].push({ regex: re, exact: false });
+        positiveExactRegexes.push(re);
+      }
+    }
+  }
+
+  while (ftsTokens.length > 0 && (ftsTokens[0] === 'AND' || ftsTokens[0] === 'OR')) {
+    ftsTokens.shift();
+  }
+  while (
+    ftsTokens.length > 0 &&
+    (ftsTokens[ftsTokens.length - 1] === 'AND' || ftsTokens[ftsTokens.length - 1] === 'OR')
+  ) {
+    ftsTokens.pop();
+  }
+
+  const activeBranches = orBranches.filter((b) => b.length > 0);
+  const needsPostFilter = hasQuotedExact || excludedRegexes.length > 0;
+
+  const matchesText = (haystack: string): boolean => {
+    for (const ex of excludedRegexes) {
+      if (ex.test(haystack)) return false;
+    }
+    if (!hasQuotedExact || activeBranches.length === 0) return true;
+    // At least one OR-branch must satisfy all of its exact quoted terms
+    return activeBranches.some((branch) => {
+      const exactItems = branch.filter((item) => item.exact);
+      if (exactItems.length === 0) {
+        // Unquoted OR-branch: passes if at least one of its terms appears (FTS5 already matched it,
+        // or check stem-friendly prefix so quoted branch isn't bypassed by an unrelated OR term)
+        return branch.every((item) => item.regex.test(haystack));
+      }
+      return exactItems.every((item) => item.regex.test(haystack));
+    });
+  };
+
+  return {
+    ftsQuery: ftsTokens.join(' '),
+    needsPostFilter,
+    positiveExactRegexes,
+    matchesText,
+  };
+}
+
 /**
  * Evaluates active keyword alert rules deterministically using FTS5 MATCH.
  */
@@ -1189,18 +1346,20 @@ export function evaluateAlertRules(targetBillId?: string): number {
   `);
 
   for (const rule of rules) {
-    const ftsQuery = buildSafeFtsQuery(rule.query);
+    const parsed = parseExactFtsQuery(rule.query);
+    const ftsQuery = parsed.ftsQuery;
     if (!ftsQuery) continue;
 
     try {
       const billSql = `
         SELECT b.id, b.session, b.chamber, b.committees_json, b.primary_author, b.coauthors_json,
+               ${parsed.needsPostFilter ? 'b.title, b.summary, b.subjects_json, b.full_text,' : ''}
                snippet(bills_fts, -1, '<mark class="fts-hit">', '</mark>', ' … ', 18) AS hit_snippet
         FROM bills_fts
         JOIN bills b ON b.id = bills_fts.bill_id
         WHERE bills_fts MATCH ?
         ${targetBillId ? 'AND b.id = ?' : ''}
-        LIMIT 40
+        LIMIT ${parsed.needsPostFilter ? 200 : 40}
       `;
       const params = targetBillId ? [ftsQuery, targetBillId] : [ftsQuery];
       const billHits = db.prepare(billSql).all(...params) as Array<{
@@ -1210,10 +1369,20 @@ export function evaluateAlertRules(targetBillId?: string): number {
         committees_json: string;
         primary_author: string;
         coauthors_json: string;
+        title?: string;
+        summary?: string;
+        subjects_json?: string;
+        full_text?: string;
         hit_snippet: string;
       }>;
 
+      let matchedBillsForRule = 0;
       for (const hit of billHits) {
+        if (matchedBillsForRule >= 40) break;
+        if (parsed.needsPostFilter) {
+          const hay = `${hit.title ?? ''} ${hit.summary ?? ''} ${hit.subjects_json ?? ''} ${hit.full_text ?? ''}`;
+          if (!parsed.matchesText(hay)) continue;
+        }
         if (rule.session && hit.session !== rule.session) continue;
         if (rule.chamber && hit.chamber !== rule.chamber) continue;
         if (rule.committee && !hit.committees_json.toLowerCase().includes(rule.committee.toLowerCase())) {
@@ -1226,6 +1395,7 @@ export function evaluateAlertRules(targetBillId?: string): number {
         ) {
           continue;
         }
+        matchedBillsForRule++;
         const eventId = `evt-${rule.id}-${hit.id}`;
         const info = insertStmt.run(eventId, rule.id, hit.id, null, 'bill', hit.hit_snippet, now);
         inserted += info.changes;

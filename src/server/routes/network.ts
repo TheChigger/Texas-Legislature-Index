@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { buildSafeFtsQuery, db, getDbMutationVersion, isProceduralCommittee } from '../db.ts';
+import { buildSafeFtsQuery, db, getDbMutationVersion, isProceduralCommittee, parseExactFtsQuery } from '../db.ts';
 import type { Chamber, NetworkEdge, NetworkGraph, NetworkNode } from '../../types.ts';
 import { computeKeywordOverlaps } from './shared.ts';
 
@@ -269,32 +269,52 @@ networkRouter.get('/network', (req, res) => {
     }
 
     if (bills.length === 0) {
-      const ftsQuery = buildSafeFtsQuery(cleanQ);
+      const parsed = parseExactFtsQuery(cleanQ);
+      const ftsQuery = parsed.ftsQuery;
       if (ftsQuery) {
         const whereSession = sessionFilter ? 'AND b.session = ?' : '';
         const params = sessionFilter ? [ftsQuery, sessionFilter] : [ftsQuery];
         try {
-          totalMatchingBills = (
-            db
+          if (parsed.needsPostFilter) {
+            const candRows = db
               .prepare(
-                `SELECT COUNT(*) AS cnt
+                `SELECT b.id, b.session, b.bill_number, b.chamber, b.title, b.summary, b.subjects_json, b.full_text, b.stage, b.influence_score
                  FROM bills_fts f
                  JOIN bills b ON b.rowid = f.rowid
-                 WHERE bills_fts MATCH ? ${whereSession}`
+                 WHERE bills_fts MATCH ? ${whereSession}
+                 ORDER BY b.influence_score DESC, bm25(bills_fts) ASC
+                 LIMIT 2000`
               )
-              .get(...params) as { cnt: number }
-          ).cnt;
+              .all(...params) as Array<NetworkBillRow & { summary: string; subjects_json: string; full_text: string }>;
 
-          bills = db
-            .prepare(
-              `SELECT b.id, b.session, b.bill_number, b.chamber, b.title, b.stage, b.influence_score
-               FROM bills_fts f
-               JOIN bills b ON b.rowid = f.rowid
-               WHERE bills_fts MATCH ? ${whereSession}
-               ORDER BY b.influence_score DESC, bm25(bills_fts) ASC
-               LIMIT ?`
-            )
-            .all(...params, limit) as NetworkBillRow[];
+            const matched = candRows.filter((r) =>
+              parsed.matchesText(`${r.bill_number} ${r.title} ${r.summary} ${r.subjects_json} ${r.full_text}`)
+            );
+            totalMatchingBills = matched.length;
+            bills = matched.slice(0, limit);
+          } else {
+            totalMatchingBills = (
+              db
+                .prepare(
+                  `SELECT COUNT(*) AS cnt
+                   FROM bills_fts f
+                   JOIN bills b ON b.rowid = f.rowid
+                   WHERE bills_fts MATCH ? ${whereSession}`
+                )
+                .get(...params) as { cnt: number }
+            ).cnt;
+
+            bills = db
+              .prepare(
+                `SELECT b.id, b.session, b.bill_number, b.chamber, b.title, b.stage, b.influence_score
+                 FROM bills_fts f
+                 JOIN bills b ON b.rowid = f.rowid
+                 WHERE bills_fts MATCH ? ${whereSession}
+                 ORDER BY b.influence_score DESC, bm25(bills_fts) ASC
+                 LIMIT ?`
+              )
+              .all(...params, limit) as NetworkBillRow[];
+          }
 
           focusLabel = `Topic: "${cleanQ}"${sessionFilter ? ` (${sessionFilter})` : ''}`;
         } catch {
