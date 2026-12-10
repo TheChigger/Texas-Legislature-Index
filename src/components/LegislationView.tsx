@@ -1,9 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   Search,
-  Link2,
-  Trash2,
-  Plus,
   Share2,
   FilePlus2,
   Download,
@@ -13,17 +10,17 @@ import {
   Sparkles,
   RefreshCw,
   FileSpreadsheet,
-  ArrowUpRight,
 } from 'lucide-react';
 import type {
   BillDetail,
   BillOutcome,
   BillSummary,
-  LinkType,
   OverviewResponse,
 } from '../types.ts';
-import { RedlineDiffPane } from './RedlineDiffPane.tsx';
 import { OutcomeIndicator } from './OutcomeIndicator.tsx';
+import { BillTextPanel } from './legislation/BillTextPanel.tsx';
+import { RelatedBillsPanel } from './legislation/RelatedBillsPanel.tsx';
+import { TestimonyHistoryPanel } from './legislation/TestimonyHistoryPanel.tsx';
 import { csvDateStamp, downloadCsv } from '../utils/csv.ts';
 
 function formatFiscalDollars(amount: number | null | undefined): string {
@@ -52,15 +49,6 @@ interface LegislationViewProps {
   onDataMutated: () => void;
 }
 
-const LINK_TYPES: LinkType[] = [
-  'Companion',
-  'Budget Rider',
-  'Omnibus Vehicle',
-  'Statutory Conflict',
-  'Supersedes',
-  'Related Policy',
-];
-
 export const LegislationView: React.FC<LegislationViewProps> = ({
   overview,
   activeSession,
@@ -69,7 +57,6 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
   onInspectPoliticianName,
   onInspectInNetwork,
   onOpenRule,
-  onOpenPlatforms,
   onOpenTloSync,
   onOpenNewBill,
   refreshSignal,
@@ -94,26 +81,7 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
 
   const [detail, setDetail] = useState<BillDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [dossierTab, setDossierTab] = useState<'overview' | 'amendments' | 'links' | 'rules' | 'public' | 'actions'>('overview');
-  const [witnessPosFilter, setWitnessPosFilter] = useState<'ALL' | 'For' | 'Against' | 'On'>('ALL');
-
-  // Cross-bill linking form
-  const [linkTargetId, setLinkTargetId] = useState('');
-  const [linkType, setLinkType] = useState<LinkType>('Related Policy');
-  const [linkNotes, setLinkNotes] = useState('');
-  const [linking, setLinking] = useState(false);
-
-  // Archive amendment form
-  const [showAmendForm, setShowAmendForm] = useState(false);
-  const [amLabel, setAmLabel] = useState('');
-  const [amNumber, setAmNumber] = useState('');
-  const [amSponsor, setAmSponsor] = useState('');
-  const [amDisposition, setAmDisposition] = useState('Adopted');
-  const [amYea, setAmYea] = useState(0);
-  const [amNay, setAmNay] = useState(0);
-  const [amSummary, setAmSummary] = useState('');
-  const [amFullText, setAmFullText] = useState('');
-  const [savingAmend, setSavingAmend] = useState(false);
+  const [dossierTab, setDossierTab] = useState<'text' | 'related' | 'history'>('text');
 
   // Saved / on-demand local LLM AI brief state
   const [showAiDrawer, setShowAiDrawer] = useState(false);
@@ -188,71 +156,10 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
     loadBillDetail(selectedBillId);
   }, [selectedBillId, refreshSignal]);
 
-  const handleCreateLink = async (e: React.FormEvent, overrideTargetId?: string, overrideType?: LinkType, overrideNotes?: string) => {
-    e.preventDefault();
-    if (!detail) return;
-    const tgt = overrideTargetId || linkTargetId;
-    if (!tgt || tgt === detail.id) return;
-    setLinking(true);
-    try {
-      const res = await fetch('/api/links', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sourceBillId: detail.id,
-          targetBillId: tgt,
-          linkType: overrideType || linkType,
-          notes: overrideNotes ?? linkNotes,
-        }),
-      });
-      if (res.ok) {
-        setLinkNotes('');
-        loadBillDetail(detail.id);
-        onDataMutated();
-      }
-    } finally {
-      setLinking(false);
-    }
-  };
-
   const handleDeleteLink = async (linkId: string) => {
     await fetch(`/api/links/${encodeURIComponent(linkId)}`, { method: 'DELETE' });
     if (detail) loadBillDetail(detail.id);
     onDataMutated();
-  };
-
-  const handleArchiveAmendment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!detail || !amLabel.trim() || !amFullText.trim()) return;
-    setSavingAmend(true);
-    try {
-      const res = await fetch(`/api/bills/${encodeURIComponent(detail.id)}/amendments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          versionCode: 'FA',
-          versionLabel: amLabel,
-          amendmentNumber: amNumber || amLabel,
-          sponsor: amSponsor || detail.primaryAuthor,
-          disposition: amDisposition,
-          yeaVotes: amYea,
-          nayVotes: amNay,
-          summary: amSummary || amLabel,
-          fullText: amFullText,
-        }),
-      });
-      if (res.ok) {
-        setShowAmendForm(false);
-        setAmLabel('');
-        setAmNumber('');
-        setAmSummary('');
-        setAmFullText('');
-        loadBillDetail(detail.id);
-        onDataMutated();
-      }
-    } finally {
-      setSavingAmend(false);
-    }
   };
 
   const handleGenerateOptionalAiBrief = async () => {
@@ -1054,19 +961,29 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
                   )}
                 </div>
 
-                {/* Dossier Sub-Tabs */}
+                {/* Consolidated 3-Tab Dossier Navigation */}
                 <div className="mt-5 flex items-center gap-6 border-t border-[#DFD9CE] pt-3 overflow-x-auto">
-                  {[
-                    { id: 'overview', label: 'Statutory Text & Fiscal' },
-                    { id: 'amendments', label: `Amendments & Redlines (${detail.amendments.length})` },
-                    { id: 'links', label: `Cross-Bill Links (${detail.links.length + detail.keywordOverlaps.length})` },
-                    { id: 'rules', label: `Agency Rules (${detail.relatedRules?.length ?? 0})` },
-                    {
-                      id: 'public',
-                      label: `Public Testimony & Outreach (${detail.witnesses.length + detail.constituentLogs.length})`,
-                    },
-                    { id: 'actions', label: `Action History (${detail.actions.length})` },
-                  ].map((t) => (
+                  {(() => {
+                    const companionCount = detail.links.filter((l) => l.linkType === 'Companion').length;
+                    const relatedCount =
+                      companionCount +
+                      detail.keywordOverlaps.length +
+                      (detail.relatedRules?.length ?? 0);
+                    return [
+                      {
+                        id: 'text',
+                        label: `Proposed Text & Versions (${detail.amendments.length})`,
+                      },
+                      {
+                        id: 'related',
+                        label: `Related Bills & Rules (${relatedCount})`,
+                      },
+                      {
+                        id: 'history',
+                        label: `Testimony & History (${detail.witnesses.length} witnesses · ${detail.actions.length} actions)`,
+                      },
+                    ];
+                  })().map((t) => (
                     <button
                       key={t.id}
                       type="button"
@@ -1084,926 +1001,25 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
               </div>
 
               {/* Dossier Body */}
-              <div className="p-6 space-y-6">
-                {dossierTab === 'overview' && (
-                  <>
-                    <div>
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E] mb-2">
-                        Legislative Summary & Indexed Scope
-                      </h3>
-                      <p className="text-sm text-[#181715] leading-relaxed">{detail.summary}</p>
-                      <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono text-[#57534E]">
-                        <span className="text-[#78716C]">Statutes:</span>
-                        <span>
-                          {detail.statuteCodes.length ? detail.statuteCodes.join(' · ') : 'General Provisions'}
-                        </span>
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#57534E]">
-                        <span className="text-[#78716C]">Indexed Subjects:</span>
-                        <span>{detail.subjects.join(' · ') || 'Uncategorized'}</span>
-                      </div>
-                    </div>
-
-                    {/* Structured LBB Fiscal Impact Panel */}
-                    {detail.fiscalImpact?.status && (
-                      <div className="border-t border-[#DFD9CE] pt-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                            LBB Fiscal Note Impact ({detail.fiscalImpact.status})
-                          </h3>
-                          {detail.fiscalImpact.versionLabel && (
-                            <span className="text-[11px] font-mono text-[#78716C]">
-                              Basis: {detail.fiscalImpact.versionLabel}
-                            </span>
-                          )}
-                        </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono tabular-nums">
-                          <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                            <div className="text-[#78716C]">2-Year GR Impact</div>
-                            <div
-                              className={`text-sm font-semibold mt-0.5 ${
-                                detail.fiscalImpact.biennialGrImpact != null && detail.fiscalImpact.biennialGrImpact < 0
-                                  ? 'text-[#991B1B]'
-                                  : detail.fiscalImpact.biennialGrImpact != null && detail.fiscalImpact.biennialGrImpact > 0
-                                    ? 'text-[#14532D]'
-                                    : 'text-[#181715]'
-                              }`}
-                            >
-                              {formatFiscalDollars(detail.fiscalImpact.biennialGrImpact)}
-                            </div>
-                          </div>
-                          <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                            <div className="text-[#78716C]">5-Year GR Impact</div>
-                            <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                              {formatFiscalDollars(detail.fiscalImpact.fiveYearGrImpact)}
-                            </div>
-                          </div>
-                          <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                            <div className="text-[#78716C]">All Funds Impact</div>
-                            <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                              {formatFiscalDollars(detail.fiscalImpact.fiveYearAllFundsImpact)}
-                            </div>
-                          </div>
-                          <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                            <div className="text-[#78716C]">FTE Staffing Delta</div>
-                            <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                              {detail.fiscalImpact.fteChange != null
-                                ? `${detail.fiscalImpact.fteChange > 0 ? '+' : ''}${detail.fiscalImpact.fteChange.toFixed(1)} FTEs`
-                                : '—'}
-                            </div>
-                          </div>
-                        </div>
-                        {detail.fiscalImpact.summary && (
-                          <p className="text-xs text-[#57534E] leading-relaxed">
-                            {detail.fiscalImpact.summary}
-                          </p>
-                        )}
-                        {detail.fiscalImpact.localGovImpact && (
-                          <p className="text-xs text-[#57534E] leading-relaxed">
-                            <span className="font-medium text-[#181715]">Local Government Impact:</span>{' '}
-                            {detail.fiscalImpact.localGovImpact}
-                          </p>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Implementing Agency Rules Quick Preview */}
-                    {detail.relatedRules && detail.relatedRules.length > 0 && (
-                      <div className="border-t border-[#DFD9CE] pt-4 space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                            Linked Texas Register Agency Rulemaking ({detail.relatedRules.length})
-                          </h3>
-                          <button
-                            type="button"
-                            onClick={() => setDossierTab('rules')}
-                            className="text-xs text-[#9A3412] hover:underline cursor-pointer"
-                          >
-                            View all rules
-                          </button>
-                        </div>
-                        <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE] bg-[#FBF9F5]">
-                          {detail.relatedRules.slice(0, 3).map((rr) => (
-                            <button
-                              key={rr.ruleId}
-                              type="button"
-                              onClick={() => onOpenRule(rr.ruleId)}
-                              className="w-full p-3 text-left hover:bg-[#F4F0E8] transition-colors cursor-pointer flex items-start justify-between gap-3"
-                            >
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#57534E]">
-                                  <span className="font-semibold text-[#9A3412]">{rr.actionType}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-semibold text-[#181715]">{rr.tacCitation}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{rr.issueDate}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="text-[#1E3A5F]">{rr.linkBasis}</span>
-                                </div>
-                                <div className="text-xs text-[#181715] font-medium mt-0.5 truncate">
-                                  {rr.agencyName} — {rr.title}
-                                </div>
-                              </div>
-                              <ArrowUpRight className="w-3.5 h-3.5 text-[#78716C] shrink-0 mt-0.5" />
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* 2026 Party Platform Vocabulary Alignment (Wordscores) & Matched Planks */}
-                    {detail.platformAlignment && (
-                      <div className="border-t border-[#DFD9CE] pt-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                            2026 Party Platform Vocabulary Alignment (Wordscores)
-                          </h3>
-                          {onOpenPlatforms && (
-                            <button
-                              type="button"
-                              onClick={onOpenPlatforms}
-                              className="text-xs text-[#9A3412] hover:underline cursor-pointer whitespace-nowrap"
-                            >
-                              Open Scaling Lab
-                            </button>
-                          )}
-                        </div>
-
-                        {(() => {
-                          const pa = detail.platformAlignment!;
-                          const clamped = Math.max(-1.2, Math.min(1.2, pa.transformedWordscore));
-                          const markerPct = ((clamped + 1.25) / 2.5) * 100;
-                          const scoreColor =
-                            pa.transformedWordscore < -0.15
-                              ? 'text-[#1E3A5F]'
-                              : pa.transformedWordscore > 0.15
-                                ? 'text-[#991B1B]'
-                                : 'text-[#181715]';
-
-                          return (
-                            <div className="p-3.5 bg-[#FBF9F5] border border-[#DFD9CE] space-y-3">
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
-                                <span className={`font-semibold ${scoreColor}`}>
-                                  Wordscore {pa.transformedWordscore > 0 ? '+' : ''}
-                                  {pa.transformedWordscore.toFixed(2)}{' '}
-                                  <span className="font-normal text-[#57534E]">
-                                    (raw {pa.rawWordscore > 0 ? '+' : ''}
-                                    {pa.rawWordscore.toFixed(3)} ± {pa.standardError.toFixed(3)})
-                                  </span>
-                                </span>
-                                <span className="text-[11px] text-[#57534E]">
-                                  {pa.overlapPct}% vocab overlap ({pa.matchedTokens}/{pa.totalTokens} tokens) ·{' '}
-                                  <strong className="text-[#181715] font-medium">
-                                    {pa.confidenceTier} Confidence
-                                  </strong>
-                                </span>
-                              </div>
-
-                              {/* 1D Axis Bar */}
-                              <div className="space-y-1">
-                                <div className="flex items-center justify-between text-[10px] font-mono text-[#78716C]">
-                                  <span className="text-[#1E3A5F]">−1.0 Dem 2026 Platform</span>
-                                  <span>0.0 Balanced</span>
-                                  <span className="text-[#991B1B]">+1.0 Rep 2026 Platform</span>
-                                </div>
-                                <div className="relative h-2.5 bg-[#EAE4D9] border border-[#DFD9CE]">
-                                  <div
-                                    style={{ left: '50%' }}
-                                    className="absolute top-0 bottom-0 w-px bg-[#181715]/40"
-                                  />
-                                  <div
-                                    style={{ left: `${markerPct}%` }}
-                                    className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full border border-[#FFFFFF] ${
-                                      pa.transformedWordscore < -0.15
-                                        ? 'bg-[#1E3A5F]'
-                                        : pa.transformedWordscore > 0.15
-                                          ? 'bg-[#991B1B]'
-                                          : 'bg-[#181715]'
-                                    }`}
-                                  />
-                                </div>
-                              </div>
-
-                              {pa.confidenceTier === 'Low' && (
-                                <p className="text-[11px] text-[#78716C]">
-                                  Caution: Sparse policy-vocabulary overlap with the 2026 reference
-                                  platforms; treat score as exploratory.
-                                </p>
-                              )}
-
-                              {(pa.topDemTerms.length > 0 || pa.topRepTerms.length > 0) && (
-                                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono">
-                                  {pa.topDemTerms.length > 0 && (
-                                    <span className="text-[#1E3A5F]">
-                                      Dem terms: {pa.topDemTerms.slice(0, 4).map((t) => t.term).join(', ')}
-                                    </span>
-                                  )}
-                                  {pa.topRepTerms.length > 0 && (
-                                    <span className="text-[#991B1B]">
-                                      Rep terms: {pa.topRepTerms.slice(0, 4).map((t) => t.term).join(', ')}
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-
-                              {pa.matchedPlanks.length > 0 && (
-                                <div className="pt-2 border-t border-[#DFD9CE] grid grid-cols-1 md:grid-cols-2 gap-3">
-                                  {pa.matchedPlanks.map((pl) => (
-                                    <div
-                                      key={pl.plankId}
-                                      className="p-2.5 bg-[#FFFFFF] border border-[#DFD9CE] space-y-1"
-                                    >
-                                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                                        <span
-                                          className={`font-semibold ${
-                                            pl.party === 'Democratic'
-                                              ? 'text-[#1E3A5F]'
-                                              : 'text-[#991B1B]'
-                                          }`}
-                                        >
-                                          {pl.party} {pl.year} · {pl.plankNumber}
-                                        </span>
-                                        <span className="text-[#78716C] tabular-nums">
-                                          sim {pl.similarityScore.toFixed(2)}
-                                        </span>
-                                      </div>
-                                      <div className="text-xs font-medium text-[#181715]">
-                                        {pl.heading}
-                                      </div>
-                                      <p className="text-[11px] text-[#57534E] leading-relaxed line-clamp-3">
-                                        {pl.excerpt}
-                                      </p>
-                                      {pl.sharedTerms.length > 0 && (
-                                        <div className="text-[10px] font-mono text-[#78716C]">
-                                          Shared: {pl.sharedTerms.join(', ')}
-                                        </div>
-                                      )}
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    )}
-
-                    {/* Deterministic Influence Breakdown */}
-                    <div className="border-t border-[#DFD9CE] pt-4">
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E] mb-3">
-                        Deterministic Influence Index Breakdown ({detail.influenceScore.toFixed(1)} / 100)
-                      </h3>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs font-mono tabular-nums">
-                        <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                          <div className="text-[#78716C]">Stage Progression</div>
-                          <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                            +{detail.influenceBreakdown?.stageWeight ?? 0}
-                          </div>
-                        </div>
-                        <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                          <div className="text-[#78716C]">Co-Authors ({detail.coauthors.length})</div>
-                          <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                            +{detail.influenceBreakdown?.coauthorWeight ?? 0}
-                          </div>
-                        </div>
-                        <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                          <div className="text-[#78716C]">Amendments ({detail.amendmentCount})</div>
-                          <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                            +{detail.influenceBreakdown?.amendmentWeight ?? 0}
-                          </div>
-                        </div>
-                        <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                          <div className="text-[#78716C]">Action Momentum</div>
-                          <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                            +{detail.influenceBreakdown?.actionWeight ?? 0}
-                          </div>
-                        </div>
-                        <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                          <div className="text-[#78716C]">Chair / Leadership</div>
-                          <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                            +{detail.influenceBreakdown?.leadershipBonus ?? 0}
-                          </div>
-                        </div>
-                        <div className="p-2.5 bg-[#FBF9F5] border border-[#DFD9CE]">
-                          <div className="text-[#78716C]">Cross-Bill Links</div>
-                          <div className="text-sm font-semibold text-[#181715] mt-0.5">
-                            +{detail.influenceBreakdown?.linkWeight ?? 0}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Full Statutory Text Excerpt */}
-                    <div className="border-t border-[#DFD9CE] pt-4">
-                      <div className="flex items-center justify-between mb-2">
-                        <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                          Indexed Statutory Text
-                        </h3>
-                        <span className="text-[11px] font-mono text-[#78716C]">{detail.source}</span>
-                      </div>
-                      <pre className="p-4 bg-[#FBF9F5] border border-[#DFD9CE] text-xs font-mono text-[#181715] whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto">
-                        {detail.fullText}
-                      </pre>
-                    </div>
-
-                    {detail.documents && detail.documents.length > 0 && (
-                      <div className="border-t border-[#DFD9CE] pt-4 space-y-2.5">
-                        <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                          Bill Analyses &amp; LBB Fiscal Notes ({detail.documents.length})
-                        </h3>
-                        <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE] bg-[#FBF9F5]">
-                          {detail.documents.map((doc) => (
-                            <div key={doc.id} className="p-3 space-y-1">
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                <span className="font-medium text-[#181715]">{doc.title}</span>
-                                <span className="font-mono text-[11px] text-[#78716C]">
-                                  {doc.docType === 'analysis' ? 'Analysis' : 'Fiscal Note'} · {doc.versionLabel}
-                                </span>
-                              </div>
-                              <p className="text-xs text-[#57534E] leading-relaxed">{doc.summary}</p>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Committees & Co-Authors */}
-                    <div className="border-t border-[#DFD9CE] pt-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                      <div>
-                        <h4 className="font-medium text-[#57534E] mb-1.5">Committee Referrals</h4>
-                        {detail.committees.length === 0 ? (
-                          <p className="text-[#78716C]">No committee referral recorded yet.</p>
-                        ) : (
-                          <ul className="space-y-1">
-                            {detail.committees.map((c, idx) => (
-                              <li key={idx} className="text-[#181715] font-mono">
-                                {c.chamber} {c.name} · {c.status}
-                                {c.ayeVotes + c.nayVotes > 0 && ` (${c.ayeVotes}-${c.nayVotes})`}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                      <div>
-                        <h4 className="font-medium text-[#57534E] mb-1.5">
-                          Co-Authors & Senate Co-Sponsors
-                        </h4>
-                        <p className="text-[#181715] leading-relaxed">
-                          {[...detail.coauthors, ...detail.cosponsors].join(' · ') || 'None recorded'}
-                        </p>
-                      </div>
-                    </div>
-                  </>
+              <div className="p-6">
+                {dossierTab === 'text' && (
+                  <BillTextPanel
+                    detail={detail}
+                    onRefreshDetail={() => loadBillDetail(detail.id)}
+                    onDataMutated={onDataMutated}
+                  />
                 )}
 
-                {dossierTab === 'rules' && (
-                  <div className="space-y-4">
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                        Linked Texas Register Agency Rulemaking ({detail.relatedRules?.length ?? 0})
-                      </h3>
-                      <span className="text-[11px] font-mono text-[#78716C]">
-                        Matched via explicit bill citations &amp; shared statutory authority
-                      </span>
-                    </div>
-
-                    {!detail.relatedRules || detail.relatedRules.length === 0 ? (
-                      <div className="p-5 border border-[#DFD9CE] bg-[#FBF9F5] text-xs text-[#57534E]">
-                        No Texas Register agency rule changes are linked to {detail.session} {detail.billNumber} yet.
-                        Sync weekly issues or paste a new Friday SOS notice from the <span className="font-medium text-[#181715]">Agency Rules</span> tab.
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE] bg-[#FBF9F5]">
-                        {detail.relatedRules.map((rr) => (
-                          <button
-                            key={rr.ruleId}
-                            type="button"
-                            onClick={() => onOpenRule(rr.ruleId)}
-                            className="w-full p-4 text-left hover:bg-[#F4F0E8] transition-colors cursor-pointer flex items-start justify-between gap-4"
-                          >
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
-                                <span className="font-semibold text-[#9A3412]">{rr.actionType}</span>
-                                <span aria-hidden="true" className="text-[#C5BDB0]">·</span>
-                                <span className="font-semibold text-[#181715]">{rr.tacCitation}</span>
-                                <span aria-hidden="true" className="text-[#C5BDB0]">·</span>
-                                <span className="text-[#57534E]">{rr.issueDate}</span>
-                                <span aria-hidden="true" className="text-[#C5BDB0]">·</span>
-                                <span className="text-[#1E3A5F]">{rr.linkBasis}</span>
-                                <span className="text-[#78716C]">({rr.matchedRef})</span>
-                              </div>
-                              <div className="text-xs font-medium text-[#1E3A5F]">{rr.agencyName}</div>
-                              <div className="text-sm font-display font-semibold text-[#181715]">
-                                {rr.title}
-                              </div>
-                              {rr.fiscalImpactAmount !== null && (
-                                <div className="text-[11px] font-mono text-[#57534E] tabular-nums">
-                                  Rule Preamble Fiscal Estimate:{' '}
-                                  <span
-                                    className={
-                                      rr.fiscalImpactAmount < 0
-                                        ? 'text-[#991B1B] font-semibold'
-                                        : 'text-[#181715] font-semibold'
-                                    }
-                                  >
-                                    {formatFiscalDollars(rr.fiscalImpactAmount)}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                            <ArrowUpRight className="w-4 h-4 text-[#78716C] shrink-0 mt-1" />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                {dossierTab === 'related' && (
+                  <RelatedBillsPanel
+                    detail={detail}
+                    onSelectBill={onSelectBill}
+                    onOpenRule={onOpenRule}
+                    onDeleteLink={handleDeleteLink}
+                  />
                 )}
 
-                {dossierTab === 'amendments' && (
-                  <div className="space-y-5">
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                        Chronological Version & Floor Amendment Archive
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => setShowAmendForm((v) => !v)}
-                        className="px-3 py-1.5 text-xs font-medium border border-[#C5BDB0] bg-[#FBF9F5] hover:border-[#9A3412] rounded inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Archive Amendment
-                      </button>
-                    </div>
-
-                    {showAmendForm && (
-                      <form
-                        onSubmit={handleArchiveAmendment}
-                        className="p-4 bg-[#F4F0E8] border border-[#C5BDB0] space-y-3"
-                      >
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                          <input
-                            type="text"
-                            placeholder="Label (e.g. Floor Amend. #8)"
-                            value={amLabel}
-                            onChange={(e) => setAmLabel(e.target.value)}
-                            className="px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                            required
-                          />
-                          <input
-                            type="text"
-                            placeholder="Short # (e.g. FA #8)"
-                            value={amNumber}
-                            onChange={(e) => setAmNumber(e.target.value)}
-                            className="px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded font-mono"
-                          />
-                          <input
-                            type="text"
-                            placeholder="Sponsor (e.g. Bernal)"
-                            value={amSponsor}
-                            onChange={(e) => setAmSponsor(e.target.value)}
-                            className="px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                          />
-                        </div>
-                        <div className="grid grid-cols-3 gap-2">
-                          <select
-                            value={amDisposition}
-                            onChange={(e) => setAmDisposition(e.target.value)}
-                            className="px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                          >
-                            <option value="Adopted">Adopted</option>
-                            <option value="Substituted">Substituted</option>
-                            <option value="Tabled">Tabled</option>
-                            <option value="Failed">Failed</option>
-                            <option value="Withdrawn">Withdrawn</option>
-                          </select>
-                          <input
-                            type="number"
-                            placeholder="Yeas"
-                            value={amYea}
-                            onChange={(e) => setAmYea(Number(e.target.value))}
-                            className="px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded font-mono"
-                          />
-                          <input
-                            type="number"
-                            placeholder="Nays"
-                            value={amNay}
-                            onChange={(e) => setAmNay(Number(e.target.value))}
-                            className="px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded font-mono"
-                          />
-                        </div>
-                        <input
-                          type="text"
-                          placeholder="Amendment summary"
-                          value={amSummary}
-                          onChange={(e) => setAmSummary(e.target.value)}
-                          className="w-full px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                        />
-                        <textarea
-                          rows={3}
-                          placeholder="Full statutory text of this version or amendment..."
-                          value={amFullText}
-                          onChange={(e) => setAmFullText(e.target.value)}
-                          className="w-full px-2.5 py-1.5 text-xs font-mono bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                          required
-                        />
-                        <div className="flex justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setShowAmendForm(false)}
-                            className="px-3 py-1.5 text-xs border border-[#C5BDB0] rounded cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="submit"
-                            disabled={savingAmend}
-                            className="px-3 py-1.5 text-xs bg-[#9A3412] text-[#FBF9F5] rounded cursor-pointer"
-                          >
-                            {savingAmend ? 'Archiving...' : 'Save & Update FTS5'}
-                          </button>
-                        </div>
-                      </form>
-                    )}
-
-                    <RedlineDiffPane billId={detail.id} amendments={detail.amendments} />
-
-                    <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE]">
-                      {detail.amendments.length === 0 ? (
-                        <div className="p-4 text-xs text-[#78716C]">
-                          No historical amendments archived yet for this bill.
-                        </div>
-                      ) : (
-                        detail.amendments.map((am) => (
-                          <div key={am.id} className="p-4 space-y-1.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-                              <span className="font-semibold text-[#181715]">
-                                {am.versionLabel}
-                              </span>
-                              <span
-                                className={`font-medium ${
-                                  am.disposition === 'Adopted' || am.disposition === 'Enacted'
-                                    ? 'text-[#14532D]'
-                                    : am.disposition === 'Tabled' || am.disposition === 'Failed'
-                                      ? 'text-[#991B1B]'
-                                      : 'text-[#57534E]'
-                                }`}
-                              >
-                                {am.disposition}
-                                {am.yeaVotes + am.nayVotes > 0 &&
-                                  ` · ${am.yeaVotes}-${am.nayVotes}`}
-                              </span>
-                            </div>
-                            <div className="text-xs text-[#57534E] font-mono">
-                              Sponsor: {am.sponsor} · Filed {am.filedDate}
-                            </div>
-                            <p className="text-xs text-[#181715] leading-relaxed">{am.summary}</p>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {dossierTab === 'links' && (
-                  <div className="space-y-6">
-                    {/* Create Manual Typed Link */}
-                    <form
-                      onSubmit={(e) => handleCreateLink(e)}
-                      className="p-4 bg-[#F4F0E8] border border-[#DFD9CE] space-y-3"
-                    >
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                        Link Related Legislation
-                      </h3>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <select
-                          value={linkTargetId}
-                          onChange={(e) => setLinkTargetId(e.target.value)}
-                          className="px-2.5 py-2 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                          required
-                        >
-                          <option value="">Select target bill to link...</option>
-                          {bills
-                            .filter((b) => b.id !== detail.id)
-                            .map((b) => (
-                              <option key={b.id} value={b.id}>
-                                {b.session} {b.billNumber} — {b.title.slice(0, 56)}
-                              </option>
-                            ))}
-                        </select>
-                        <select
-                          value={linkType}
-                          onChange={(e) => setLinkType(e.target.value as LinkType)}
-                          className="px-2.5 py-2 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                        >
-                          {LINK_TYPES.map((lt) => (
-                            <option key={lt} value={lt}>
-                              {lt}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={linkNotes}
-                          onChange={(e) => setLinkNotes(e.target.value)}
-                          placeholder="Researcher note (e.g., Article III funding rider, statutory conflict)..."
-                          className="flex-1 px-2.5 py-1.5 text-xs bg-[#FFFFFF] border border-[#C5BDB0] rounded"
-                        />
-                        <button
-                          type="submit"
-                          disabled={linking || !linkTargetId}
-                          className="px-3.5 py-1.5 text-xs font-medium bg-[#9A3412] text-[#FBF9F5] rounded hover:bg-[#7C2D12] disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                        >
-                          <Link2 className="w-3.5 h-3.5" />
-                          Save Link
-                        </button>
-                      </div>
-                    </form>
-
-                    {/* Curated Cross-Bill Links */}
-                    <div>
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E] mb-2">
-                        Curated Cross-Bill Relationships ({detail.links.length})
-                      </h3>
-                      {detail.links.length === 0 ? (
-                        <p className="text-xs text-[#78716C]">No manual bill links created yet.</p>
-                      ) : (
-                        <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE]">
-                          {detail.links.map((lnk) => (
-                            <div key={lnk.id} className="p-3.5 flex items-start justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2 text-xs font-mono">
-                                  <span className="font-semibold text-[#9A3412]">
-                                    {lnk.linkType}
-                                  </span>
-                                  <span aria-hidden="true">·</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectBill(lnk.targetBillId)}
-                                    className="font-semibold text-[#1E3A5F] hover:underline cursor-pointer"
-                                  >
-                                    {lnk.targetSession} {lnk.targetBillNumber}
-                                  </button>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="text-[#57534E]">{lnk.targetStage}</span>
-                                </div>
-                                <p className="text-xs text-[#181715] mt-1">{lnk.targetTitle}</p>
-                                {lnk.notes && (
-                                  <p className="text-xs text-[#57534E] mt-1 italic">{lnk.notes}</p>
-                                )}
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteLink(lnk.id)}
-                                className="p-1.5 text-[#78716C] hover:text-[#991B1B] cursor-pointer shrink-0"
-                                aria-label="Remove bill link"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Deterministic Keyword-Overlap Matches */}
-                    <div>
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E] mb-2">
-                        Deterministic Keyword-Overlap Bills ({detail.keywordOverlaps.length})
-                      </h3>
-                      {detail.keywordOverlaps.length === 0 ? (
-                        <p className="text-xs text-[#78716C]">
-                          No cross-bill keyword overlaps exceeded the threshold.
-                        </p>
-                      ) : (
-                        <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE]">
-                          {detail.keywordOverlaps.map((ov) => {
-                            const alreadyLinked = detail.links.some(
-                              (l) => l.targetBillId === ov.billId
-                            );
-                            return (
-                              <div key={ov.billId} className="p-3.5 flex items-start justify-between gap-3">
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2 text-xs font-mono">
-                                    <button
-                                      type="button"
-                                      onClick={() => onSelectBill(ov.billId)}
-                                      className="font-semibold text-[#181715] hover:text-[#9A3412] cursor-pointer"
-                                    >
-                                      {ov.session} {ov.billNumber}
-                                    </button>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="text-[#57534E]">{ov.stage}</span>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="text-[#14532D] font-medium tabular-nums">
-                                      {ov.overlapScore} shared terms
-                                    </span>
-                                  </div>
-                                  <p className="text-xs text-[#181715] mt-1">{ov.title}</p>
-                                  <p className="text-[11px] font-mono text-[#78716C] mt-1">
-                                    Matched terms: {ov.sharedKeywords.join(' · ')}
-                                  </p>
-                                </div>
-                                {!alreadyLinked && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) =>
-                                      handleCreateLink(
-                                        e,
-                                        ov.billId,
-                                        'Related Policy',
-                                        `Auto-linked via shared keywords: ${ov.sharedKeywords.join(', ')}`
-                                      )
-                                    }
-                                    className="px-2.5 py-1 text-xs border border-[#C5BDB0] hover:border-[#9A3412] rounded shrink-0 cursor-pointer whitespace-nowrap"
-                                  >
-                                    + Pin Link
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {dossierTab === 'public' && (
-                  <div className="space-y-6">
-                    {/* Sentiment Breakdown Grid */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono tabular-nums">
-                      <div className="p-3 bg-[#FBF9F5] border border-[#DFD9CE]">
-                        <div className="text-[#78716C]">Witnesses For</div>
-                        <div className="text-base font-semibold text-[#14532D] mt-0.5">
-                          {detail.publicSentiment?.forCount ?? 0}
-                        </div>
-                      </div>
-                      <div className="p-3 bg-[#FBF9F5] border border-[#DFD9CE]">
-                        <div className="text-[#78716C]">Witnesses Against</div>
-                        <div className="text-base font-semibold text-[#991B1B] mt-0.5">
-                          {detail.publicSentiment?.againstCount ?? 0}
-                        </div>
-                      </div>
-                      <div className="p-3 bg-[#FBF9F5] border border-[#DFD9CE]">
-                        <div className="text-[#78716C]">Citizen (Self) vs. Org</div>
-                        <div className="text-base font-semibold text-[#181715] mt-0.5">
-                          {detail.publicSentiment?.citizenSelfCount ?? 0} / {detail.publicSentiment?.orgCount ?? 0}
-                        </div>
-                      </div>
-                      <div className="p-3 bg-[#FBF9F5] border border-[#DFD9CE]">
-                        <div className="text-[#78716C]">Constituent Contacts</div>
-                        <div className="text-base font-semibold text-[#9A3412] mt-0.5">
-                          {(
-                            (detail.publicSentiment?.constituentSupportVolume ?? 0) +
-                            (detail.publicSentiment?.constituentOpposeVolume ?? 0) +
-                            (detail.publicSentiment?.constituentAmendVolume ?? 0)
-                          ).toLocaleString()}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* TLO Committee Witness Registrations */}
-                    <div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                        <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E]">
-                          TLO Committee Witness Registrations ({detail.witnesses.length})
-                        </h3>
-                        <div className="inline-flex border border-[#C5BDB0] bg-[#FFFFFF] rounded overflow-hidden text-xs">
-                          {(['ALL', 'For', 'Against', 'On'] as const).map((pos) => (
-                            <button
-                              key={pos}
-                              type="button"
-                              onClick={() => setWitnessPosFilter(pos)}
-                              className={`px-2.5 py-1 cursor-pointer ${
-                                witnessPosFilter === pos
-                                  ? 'bg-[#181715] text-[#FBF9F5]'
-                                  : 'text-[#57534E] hover:text-[#181715]'
-                              }`}
-                            >
-                              {pos === 'ALL' ? 'All' : pos}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {detail.witnesses.length === 0 ? (
-                        <div className="p-4 border border-[#DFD9CE] text-xs text-[#78716C]">
-                          No TLO witness registrations indexed for this bill yet. Sync from TLO FTP to pull available <span className="font-mono">witlistbill</span> HTML records.
-                        </div>
-                      ) : (
-                        <div className="overflow-x-auto border border-[#DFD9CE]">
-                          <table className="w-full text-left text-xs">
-                            <thead className="bg-[#F4F0E8] border-b border-[#DFD9CE] text-[#57534E]">
-                              <tr>
-                                <th className="px-3 py-2 font-medium">Witness</th>
-                                <th className="px-3 py-2 font-medium">Affiliation / Entity</th>
-                                <th className="px-3 py-2 font-medium">Type</th>
-                                <th className="px-3 py-2 font-medium">Position</th>
-                                <th className="px-3 py-2 font-medium text-right">Appearance</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-[#DFD9CE]">
-                              {detail.witnesses
-                                .filter((w) => witnessPosFilter === 'ALL' || w.position === witnessPosFilter)
-                                .map((w) => (
-                                  <tr key={w.id} className="hover:bg-[#FBF9F5]">
-                                    <td className="px-3 py-2 font-medium text-[#181715]">
-                                      {w.witnessName}
-                                    </td>
-                                    <td className="px-3 py-2 text-[#57534E]">{w.affiliation}</td>
-                                    <td className="px-3 py-2 font-mono text-[#78716C]">
-                                      {w.isCitizenSelf ? 'Citizen (Self)' : 'Organization'}
-                                    </td>
-                                    <td
-                                      className={`px-3 py-2 font-mono font-semibold ${
-                                        w.position === 'For'
-                                          ? 'text-[#14532D]'
-                                          : w.position === 'Against'
-                                            ? 'text-[#991B1B]'
-                                            : 'text-[#1E3A5F]'
-                                      }`}
-                                    >
-                                      {w.position}
-                                    </td>
-                                    <td className="px-3 py-2 font-mono text-right text-[#57534E]">
-                                      {w.testified ? 'Testified' : 'Registered'}
-                                    </td>
-                                  </tr>
-                                ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Constituent Outreach Logs */}
-                    <div>
-                      <h3 className="text-xs font-condensed uppercase tracking-wider text-[#57534E] mb-2">
-                        Constituent Outreach & District Communications ({detail.constituentLogs.length})
-                      </h3>
-                      {detail.constituentLogs.length === 0 ? (
-                        <div className="p-4 border border-[#DFD9CE] text-xs text-[#78716C]">
-                          No constituent outreach batches logged for this bill. Use the Receptivity tab to record constituent call logs or email campaigns.
-                        </div>
-                      ) : (
-                        <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE]">
-                          {detail.constituentLogs.map((c) => (
-                            <div key={c.id} className="p-3.5 space-y-1">
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-medium text-[#181715]">{c.channel}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span
-                                    className={
-                                      c.stance === 'Support'
-                                        ? 'text-[#14532D] font-semibold'
-                                        : c.stance === 'Oppose'
-                                          ? 'text-[#991B1B] font-semibold'
-                                          : 'text-[#92400E] font-semibold'
-                                    }
-                                  >
-                                    {c.stance}
-                                  </span>
-                                </div>
-                                <span className="tabular-nums text-[#57534E]">
-                                  {c.volumeCount.toLocaleString()} contacts · {c.loggedDate}
-                                </span>
-                              </div>
-                              <p className="text-xs text-[#181715] leading-relaxed">{c.summary}</p>
-                              <div className="text-[11px] font-mono text-[#78716C]">
-                                {c.committeeName && `Committee: ${c.committeeName}`}
-                                {c.politicianName && ` · Office: ${c.politicianName}`}
-                                {c.topicKeywords && ` · Keywords: ${c.topicKeywords}`}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {dossierTab === 'actions' && (
-                  <div className="divide-y divide-[#DFD9CE] border border-[#DFD9CE]">
-                    {detail.actions.length === 0 ? (
-                      <div className="p-4 text-xs text-[#78716C]">No action history logged.</div>
-                    ) : (
-                      detail.actions.map((act) => (
-                        <div key={act.id} className="p-3.5 flex items-start gap-4 text-xs">
-                          <span className="font-mono text-[#57534E] tabular-nums w-24 shrink-0">
-                            {act.actionDate}
-                          </span>
-                          <span className="font-mono text-[#78716C] w-14 shrink-0">
-                            {act.actionNumber || '—'}
-                          </span>
-                          <span className="text-[#181715]">{act.description}</span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                )}
+                {dossierTab === 'history' && <TestimonyHistoryPanel detail={detail} />}
               </div>
             </div>
           )}

@@ -13,7 +13,8 @@ import {
   syncBillFts,
   upsertLegislatorRecord,
 } from './db.ts';
-import { decodeHtmlEntities, htmlToCleanPlainText } from './textClean.ts';
+import { decodeHtmlEntities, htmlToCleanPlainText, tloBillHtmlToRedlineHtml } from './textClean.ts';
+import { extractTexasStatuteCodes } from './statutes.ts';
 import { recomputeBillFiscalImpact } from './fiscalParser.ts';
 import { relinkAllRulesToBills } from './texasRegister.ts';
 import { scoreSessionBills } from './partyPlatforms.ts';
@@ -608,8 +609,8 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
     `INSERT INTO bills (
       id, session, bill_number, chamber, title, summary, statute_codes, status, stage,
       primary_author, coauthors_json, sponsors_json, cosponsors_json, committees_json,
-      subjects_json, last_action, last_action_date, filed_date, source, full_text
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      subjects_json, last_action, last_action_date, filed_date, source, full_text, full_text_html
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       session = excluded.session,
       bill_number = excluded.bill_number,
@@ -633,6 +634,10 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
         WHEN length(excluded.full_text) >= length(bills.full_text) OR excluded.full_text != excluded.title
         THEN excluded.full_text
         ELSE bills.full_text
+      END,
+      full_text_html = CASE
+        WHEN length(excluded.full_text_html) > 0 THEN excluded.full_text_html
+        ELSE bills.full_text_html
       END`
   );
   const deleteActionsStmt = db.prepare(`DELETE FROM bill_actions WHERE bill_id = ?`);
@@ -647,8 +652,8 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
   const upsertAmendStmt = db.prepare(
     `INSERT INTO amendments (
       id, bill_id, version_code, version_label, amendment_number, sponsor, filed_date,
-      disposition, yea_votes, nay_votes, pnv_votes, summary, full_text, sort_order
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      disposition, yea_votes, nay_votes, pnv_votes, summary, full_text, full_text_html, sort_order
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       version_code = excluded.version_code,
       version_label = excluded.version_label,
@@ -661,6 +666,10 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
       pnv_votes = excluded.pnv_votes,
       summary = excluded.summary,
       full_text = excluded.full_text,
+      full_text_html = CASE
+        WHEN length(excluded.full_text_html) > 0 THEN excluded.full_text_html
+        ELSE amendments.full_text_html
+      END,
       sort_order = excluded.sort_order`
   );
   const checkBillExistsStmt = db.prepare(`SELECT id FROM bills WHERE id = ?`);
@@ -732,8 +741,9 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
       filedDate: string;
       stage: BillStage;
       latestText: string;
+      latestHtml: string;
       parsedActions: Array<{ id: string; actionDate: string; actionNumber: string; description: string }>;
-      versionRows: Array<{ id: string; versionCode: string; versionLabel: string; text: string; sortOrder: number }>;
+      versionRows: Array<{ id: string; versionCode: string; versionLabel: string; text: string; html: string; sortOrder: number }>;
       companionNums: string[];
       witnessRows: Array<{
         id: string;
@@ -777,7 +787,8 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
         payload.lastActionDate,
         payload.filedDate,
         `ftp://ftp.legis.state.tx.us/bills/${session}`,
-        payload.latestText
+        payload.latestText,
+        payload.latestHtml
       );
 
       deleteActionsStmt.run(payload.billId);
@@ -819,6 +830,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
           0,
           `${vr.versionLabel} downloaded from TLO FTP`,
           vr.text,
+          vr.html,
           vr.sortOrder
         );
         syncAmendmentFts(vr.id);
@@ -1005,11 +1017,13 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
           const stage = inferStageFromTlo(lastAction, committees);
 
           let latestText = caption;
+          let latestHtml = '';
           const versionRows: Array<{
             id: string;
             versionCode: string;
             versionLabel: string;
             text: string;
+            html: string;
             sortOrder: number;
           }> = [];
 
@@ -1030,12 +1044,14 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
                   downloadString(c, `${textDir}/${fileName}`)
                 );
                 const plain = htmlToPlainText(html);
+                const redlineHtml = tloBillHtmlToRedlineHtml(html);
                 if (plain) {
                   versionRows.push({
                     id: `${billId}-ver-${vCode}`,
                     versionCode: vCode,
                     versionLabel: VERSION_LABELS[vCode] ?? `Version ${vCode}`,
                     text: plain,
+                    html: redlineHtml,
                     sortOrder: orderMap[vCode] ?? 2,
                   });
                 }
@@ -1046,6 +1062,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
             versionRows.sort((a, b) => a.sortOrder - b.sortOrder);
             if (versionRows.length > 0) {
               latestText = versionRows[versionRows.length - 1].text;
+              latestHtml = versionRows[versionRows.length - 1].html;
             }
           }
 
@@ -1174,13 +1191,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
           const companionNums = Array.from(companionSet);
 
           const primaryAuthor = authors[0] || 'Unassigned';
-          const statuteMatches = Array.from(
-            new Set(
-              latestText.match(
-                /(?:Education|Tax|Utilities|Government|Health and Safety|Water|Penal|Insurance|Finance|Local Government|Property|Transportation)\s+Code/gi
-              ) ?? []
-            )
-          );
+          const statuteMatches = extractTexasStatuteCodes(`${caption}\n${latestText}`);
 
           const addedLinks = persistBillTransaction({
             billId,
@@ -1199,6 +1210,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
             filedDate,
             stage,
             latestText,
+            latestHtml,
             parsedActions,
             versionRows,
             companionNums,
@@ -1611,6 +1623,97 @@ export async function syncLegislatorsFromTloFtp(
     houseCount,
     senateCount,
     sourceHost: 'ftp://ftp.legis.state.tx.us',
+  };
+}
+
+/**
+ * Fetches official TLO HTML bill text versions for a single bill on demand,
+ * preserving <u> (proposed additions) and <s> (proposed deletions) in full_text_html.
+ */
+export async function fetchAndStoreBillRedlineHtml(billId: string): Promise<{
+  fullTextHtml: string;
+  versionsUpdated: number;
+}> {
+  const bill = db
+    .prepare(`SELECT id, session, bill_number FROM bills WHERE id = ?`)
+    .get(billId) as { id: string; session: string; bill_number: string } | undefined;
+
+  if (!bill) {
+    throw new Error('Bill not found');
+  }
+
+  const meta = parseBillNumberMeta(bill.bill_number);
+  const billTypeMap: Record<string, TloBillType> = {
+    HB: 'house_bills',
+    SB: 'senate_bills',
+    HJR: 'house_joint_resolutions',
+    SJR: 'senate_joint_resolutions',
+  };
+  const billType = billTypeMap[meta.prefix];
+  if (!billType) {
+    throw new Error(`Unsupported bill prefix "${meta.prefix}" for TLO FTP billtext lookup`);
+  }
+
+  const dirPath = `/bills/${bill.session}/billtext/html/${billType}/${meta.bucket}`;
+  const orderMap: Record<string, number> = { I: 1, H: 2, E: 3, S: 4, F: 5 };
+  const clientRef = { current: new ftp.Client(15000) };
+
+  const downloaded: Array<{ versionCode: string; html: string; plain: string; sortOrder: number }> = [];
+  try {
+    await clientRef.current.access({ host: 'ftp.legis.state.tx.us' });
+    const files = await withFtpRetry(clientRef, (c) => c.list(dirPath));
+    const matching = files
+      .map((f) => f.name)
+      .filter((name) => name.toUpperCase().startsWith(meta.padded) && name.toLowerCase().endsWith('.htm'))
+      .sort((a, b) => a.localeCompare(b));
+
+    for (const fileName of matching) {
+      const vMatch = fileName.match(/([IHESF])\.htm$/i);
+      const vCode = vMatch ? vMatch[1].toUpperCase() : 'I';
+      try {
+        const rawHtml = await withFtpRetry(clientRef, (c) => downloadString(c, `${dirPath}/${fileName}`));
+        const redlineHtml = tloBillHtmlToRedlineHtml(rawHtml);
+        const plain = htmlToPlainText(rawHtml);
+        if (redlineHtml) {
+          downloaded.push({
+            versionCode: vCode,
+            html: redlineHtml,
+            plain,
+            sortOrder: orderMap[vCode] ?? 2,
+          });
+        }
+      } catch {
+        // Skip unreadable version file
+      }
+    }
+  } finally {
+    try {
+      clientRef.current.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  downloaded.sort((a, b) => a.sortOrder - b.sortOrder);
+  if (downloaded.length === 0) {
+    return { fullTextHtml: '', versionsUpdated: 0 };
+  }
+
+  const latest = downloaded[downloaded.length - 1];
+  const updBill = db.prepare(`UPDATE bills SET full_text_html = ? WHERE id = ?`);
+  const updAmend = db.prepare(`UPDATE amendments SET full_text_html = ? WHERE bill_id = ? AND version_code = ?`);
+
+  const tx = db.transaction(() => {
+    updBill.run(latest.html, bill.id);
+    for (const d of downloaded) {
+      updAmend.run(d.html, bill.id, d.versionCode);
+    }
+  });
+  tx();
+
+  return {
+    fullTextHtml: latest.html,
+    versionsUpdated: downloaded.length,
   };
 }
 

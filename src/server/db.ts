@@ -517,11 +517,19 @@ export function initSchema(): void {
     ['local_gov_impact', `TEXT NOT NULL DEFAULT ''`],
     ['fiscal_note_version', `TEXT NOT NULL DEFAULT ''`],
     ['fiscal_summary', `TEXT NOT NULL DEFAULT ''`],
+    ['full_text_html', `TEXT NOT NULL DEFAULT ''`],
   ];
   for (const [col, def] of fiscalMigrations) {
     if (!billCols.has(col)) {
       db.exec(`ALTER TABLE bills ADD COLUMN ${col} ${def}`);
     }
+  }
+
+  const amendCols = new Set(
+    (db.prepare(`PRAGMA table_info(amendments)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!amendCols.has('full_text_html')) {
+    db.exec(`ALTER TABLE amendments ADD COLUMN full_text_html TEXT NOT NULL DEFAULT ''`);
   }
 
   // Canonicalize symmetric bill_links pairs (min(id), max(id)) and remove any duplicate edges

@@ -45,6 +45,137 @@ export const TEXAS_CODE_CATALOG: TexasCodeCatalogEntry[] = [
   { code: 'WL', zipCode: 'wl', codeId: 32, name: 'Auxiliary Water Laws' },
 ];
 
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const STATUTE_CODE_PATTERNS: Array<{ canonical: string; regex: RegExp }> = TEXAS_CODE_CATALOG.filter(
+  (entry) => entry.code !== 'I1'
+).map((entry) => {
+  // Match both "&" and "and", straight and curly apostrophes, and optional leading "Texas"
+  const patternBody = escapeRegexLiteral(entry.name)
+    .replace(/\\&|&/g, '(?:&|and)')
+    .replace(/[’']/g, "[’']")
+    .replace(/\s+/g, '\\s+');
+  return {
+    canonical: entry.name,
+    regex: new RegExp(`\\b${patternBody}\\b`, 'i'),
+  };
+});
+
+/**
+ * Extracts all referenced Texas Statute Code names (across all 31 entries in TEXAS_CODE_CATALOG)
+ * normalized to their canonical names.
+ */
+export function extractTexasStatuteCodes(text: string): string[] {
+  if (!text) return [];
+  const found: string[] = [];
+  for (const item of STATUTE_CODE_PATTERNS) {
+    if (item.regex.test(text)) {
+      found.push(item.canonical);
+    }
+  }
+  return found;
+}
+
+const CODE_NAME_ALTERNATION = TEXAS_CODE_CATALOG.filter((e) => e.code !== 'I1')
+  .map((e) =>
+    escapeRegexLiteral(e.name)
+      .replace(/\\&|&/g, '(?:&|and)')
+      .replace(/[’']/g, "[’']")
+      .replace(/\s+/g, '\\s+')
+  )
+  .sort((a, b) => b.length - a.length)
+  .join('|');
+
+const SECTION_CITE_REGEX = new RegExp(
+  `(?:Section|Sec\\.?|Sections)\\s+(\\d+[A-Za-z]?\\.\\d+[A-Za-z0-9-]*)[^\\n.;]{0,80}?\\b(${CODE_NAME_ALTERNATION})\\b`,
+  'gi'
+);
+
+const CHAPTER_CITE_REGEX = new RegExp(
+  `(?:Chapter|Ch\\.?)\\s+(\\d+[A-Za-z]?)[^\\n.;]{0,60}?\\b(${CODE_NAME_ALTERNATION})\\b`,
+  'gi'
+);
+
+const CANONICAL_CODE_LOOKUP = new Map<string, string>(
+  TEXAS_CODE_CATALOG.map((e) => [
+    e.name.toLowerCase().replace(/&/g, 'and').replace(/[’']/g, "'").replace(/\s+/g, ' ').trim(),
+    e.name,
+  ])
+);
+
+function normalizeMatchedCodeName(raw: string): string {
+  const key = raw.toLowerCase().replace(/&/g, 'and').replace(/[’']/g, "'").replace(/\s+/g, ' ').trim();
+  return CANONICAL_CODE_LOOKUP.get(key) ?? raw.trim();
+}
+
+/**
+ * Extracts specific Texas statutory section citations (e.g. "Government Code § 662.003")
+ * and chapter citations (e.g. "Government Code Ch. 453") for high-precision cross-bill linking.
+ */
+export function extractStatuteSectionCitations(text: string): {
+  sections: string[];
+  chapters: string[];
+} {
+  if (!text) return { sections: [], chapters: [] };
+  const sections = new Set<string>();
+  const chapters = new Set<string>();
+
+  SECTION_CITE_REGEX.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SECTION_CITE_REGEX.exec(text)) !== null) {
+    const sec = m[1].trim();
+    const code = normalizeMatchedCodeName(m[2]);
+    sections.add(`${code} § ${sec}`);
+  }
+
+  CHAPTER_CITE_REGEX.lastIndex = 0;
+  while ((m = CHAPTER_CITE_REGEX.exec(text)) !== null) {
+    const ch = m[1].trim();
+    const code = normalizeMatchedCodeName(m[2]);
+    chapters.add(`${code} Ch. ${ch}`);
+  }
+
+  return {
+    sections: Array.from(sections),
+    chapters: Array.from(chapters),
+  };
+}
+
+/**
+ * Backfills bills.statute_codes across existing bills using all 31 Texas Statute Codes.
+ */
+export function backfillAllBillStatuteCodes(): number {
+  const rows = db
+    .prepare(`SELECT id, statute_codes, title, full_text FROM bills`)
+    .all() as Array<{ id: string; statute_codes: string; title: string; full_text: string }>;
+
+  const upd = db.prepare(`UPDATE bills SET statute_codes = ? WHERE id = ?`);
+  let updated = 0;
+
+  const tx = db.transaction(() => {
+    for (const r of rows) {
+      const extracted = extractTexasStatuteCodes(`${r.title}\n${r.full_text}`);
+      if (extracted.length === 0) continue;
+      let existing: string[] = [];
+      try {
+        existing = JSON.parse(r.statute_codes || '[]') as string[];
+      } catch {
+        existing = [];
+      }
+      const merged = Array.from(new Set([...existing.map(normalizeMatchedCodeName), ...extracted]));
+      const nextJson = JSON.stringify(merged);
+      if (nextJson !== r.statute_codes) {
+        upd.run(nextJson, r.id);
+        updated += 1;
+      }
+    }
+  });
+  tx();
+  return updated;
+}
+
 /**
  * Pure-Node ZIP Central Directory extractor (supports Store=0 and Deflate=8).
  */

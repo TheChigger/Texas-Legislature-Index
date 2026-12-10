@@ -16,6 +16,7 @@ import {
 import { computeLineDiff } from './diff.ts';
 import {
   cancelTloSyncJob,
+  fetchAndStoreBillRedlineHtml,
   getLatestTloSyncJob,
   getTloSyncJob,
   listTloFtpSessions,
@@ -24,7 +25,12 @@ import {
   syncLegislatorsFromTloFtp,
   type TloBillType,
 } from './tloFtp.ts';
-import { fetchStatuteSnapshotByDate, syncTexasCodeFromTloFtp } from './statutes.ts';
+import {
+  backfillAllBillStatuteCodes,
+  extractStatuteSectionCitations,
+  fetchStatuteSnapshotByDate,
+  syncTexasCodeFromTloFtp,
+} from './statutes.ts';
 import {
   deleteResearchHistoryItem,
   listResearchHistory,
@@ -136,6 +142,7 @@ interface RawBillRow {
   action_count: number;
   source: string;
   full_text?: string;
+  full_text_html?: string;
   link_count?: number;
   fiscal_status?: string | null;
   biennial_gr_impact?: number | null;
@@ -344,64 +351,319 @@ function mapBillRow(row: RawBillRow): BillSummary {
 }
 
 const STOPWORDS = new Set([
-  'relating', 'texas', 'state', 'section', 'chapter', 'code', 'amended', 'adding', 'public',
-  'program', 'act', 'shall', 'under', 'from', 'with', 'that', 'this', 'bill', 'certain',
-  'requiring', 'authorizing', 'establishing', 'providing', 'system', 'general', 'funds',
+  'relating', 'texas', 'state', 'section', 'sections', 'chapter', 'subchapter', 'subsection',
+  'article', 'title', 'code', 'amended', 'amending', 'adding', 'repealing', 'public', 'program',
+  'act', 'shall', 'under', 'from', 'with', 'that', 'this', 'bill', 'certain', 'requiring',
+  'authorizing', 'establishing', 'providing', 'system', 'general', 'funds', 'author', 'primary',
+  'record', 'government', 'legislature', 'house', 'senate', 'committee', 'session', 'filed',
+  'entitled', 'enacted', 'follows', 'read', 'effective', 'september', 'january', 'person',
+  'persons', 'other', 'agency', 'department', 'commission', 'board', 'office', 'county', 'local',
+  'district', 'authority', 'service', 'services', 'report', 'notice', 'order', 'rule', 'rules',
+  'time', 'year', 'years', 'date', 'period', 'number', 'amount', 'based', 'including', 'regarding',
+  'concerning', 'respect', 'purposes', 'purpose', 'manner', 'provisions', 'provision', 'requirements',
+  'requirement', 'procedures', 'procedure', 'administration', 'operation', 'regulation', 'penalties',
+  'penalty', 'offense', 'criminal', 'civil', 'court', 'member', 'members', 'entity', 'entities',
+  'applicable', 'designated', 'specified', 'defined', 'means', 'described', 'provided', 'required',
+  'authorized', 'following', 'before', 'after', 'during', 'within', 'without', 'between', 'through',
+  'thereof', 'herein', 'such', 'each', 'more', 'less', 'only', 'also', 'into', 'over', 'upon',
+  'than', 'been', 'being', 'have', 'has', 'made', 'make', 'does', 'will', 'would', 'could',
+  'should', 'must', 'take', 'takes', 'effect', 'days', 'day', 'amended', 'addition', 'creation',
+  'use', 'using', 'used', 'form', 'information', 'subject', 'action', 'right', 'rights', 'duty',
+  'duties', 'powers', 'power', 'plan', 'policy', 'standard', 'standards', 'process', 'review',
 ]);
 
 function extractBillTokens(bill: { title: string; summary: string; subjects_json: string; statute_codes: string }): string[] {
   const subjects = (JSON.parse(bill.subjects_json || '[]') as string[]).join(' ');
-  const statutes = (JSON.parse(bill.statute_codes || '[]') as string[]).join(' ');
-  const combined = `${bill.title} ${bill.summary} ${subjects} ${statutes}`.toLowerCase();
+  const summaryClean =
+    bill.summary && !bill.summary.trim().startsWith('TLO FTP Record') ? bill.summary : '';
+  const combined = `${bill.title} ${summaryClean} ${subjects}`.toLowerCase();
   const words = combined.match(/[a-z]{4,}/g) ?? [];
   return Array.from(new Set(words.filter((w) => !STOPWORDS.has(w))));
 }
 
+function extractCaptionTokens(title: string): string[] {
+  const words = (title || '').toLowerCase().match(/[a-z]{4,}/g) ?? [];
+  return Array.from(new Set(words.filter((w) => !STOPWORDS.has(w))));
+}
+
+function extractQuotedPhrases(text: string): string[] {
+  const phrases: string[] = [];
+  const seen = new Set<string>();
+  const re = /["“]([^"”]{5,80})["”]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text || '')) !== null) {
+    const cleaned = m[1].replace(/\s+/g, ' ').trim();
+    const key = cleaned.toLowerCase();
+    if (cleaned.length >= 5 && !seen.has(key)) {
+      seen.add(key);
+      phrases.push(cleaned);
+    }
+  }
+  return phrases;
+}
+
+const BOILERPLATE_SHINGLE_RE =
+  /\b(?:bill to be entitled|enacted by the legislature|legislature of the state|state of texas|this act takes effect|amended to read as|to read as follows|takes effect september|takes effect immediately|two thirds of all)\b/;
+
+function extractSubstantiveShingles(fullText: string): Set<string> {
+  const cleaned = (fullText || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const words = cleaned.split(' ').filter((w) => w.length >= 2);
+  const shingles = new Set<string>();
+  const step = words.length > 3000 ? 4 : 2;
+  for (let i = 0; i + 5 <= words.length && shingles.size < 1200; i += step) {
+    const phrase = `${words[i]} ${words[i + 1]} ${words[i + 2]} ${words[i + 3]} ${words[i + 4]}`;
+    if (BOILERPLATE_SHINGLE_RE.test(phrase)) continue;
+    // Require at least 2 non-stopword substantive words in the 5-gram
+    let substantive = 0;
+    for (let j = i; j < i + 5; j++) {
+      if (words[j].length >= 4 && !STOPWORDS.has(words[j])) substantive++;
+    }
+    if (substantive >= 2) {
+      shingles.add(phrase);
+    }
+  }
+  return shingles;
+}
+
 function computeKeywordOverlaps(billId: string): KeywordOverlapMatch[] {
   const target = db
-    .prepare(`SELECT id, title, summary, subjects_json, statute_codes FROM bills WHERE id = ?`)
+    .prepare(
+      `SELECT id, session, bill_number, primary_author, title, summary, subjects_json, statute_codes, full_text
+       FROM bills WHERE id = ?`
+    )
     .get(billId) as
-    | { id: string; title: string; summary: string; subjects_json: string; statute_codes: string }
+    | {
+        id: string;
+        session: string;
+        bill_number: string;
+        primary_author: string;
+        title: string;
+        summary: string;
+        subjects_json: string;
+        statute_codes: string;
+        full_text: string;
+      }
     | undefined;
   if (!target) return [];
 
+  const targetBody = `${target.title}\n${target.full_text || ''}`;
+  const targetCites = extractStatuteSectionCitations(targetBody);
+  const targetSections = new Set(targetCites.sections);
+  const targetChapters = new Set(targetCites.chapters);
+  const targetQuoted = extractQuotedPhrases(target.title);
+  const targetCaptionTokens = extractCaptionTokens(target.title);
+  const targetCaptionSet = new Set(targetCaptionTokens);
   const targetTokens = new Set(extractBillTokens(target));
-  const others = db
-    .prepare(
-      `SELECT id, bill_number, session, title, summary, stage, subjects_json, statute_codes
-       FROM bills
-       WHERE id != ?
-       ORDER BY influence_score DESC
-       LIMIT 600`
-    )
-    .all(billId) as Array<{
+  const targetShingles = extractSubstantiveShingles(target.full_text || '');
+
+  type CandidateRow = {
     id: string;
     bill_number: string;
     session: string;
+    primary_author: string;
     title: string;
     summary: string;
     stage: string;
     subjects_json: string;
     statute_codes: string;
-  }>;
+    full_text: string;
+  };
+
+  const candidates = new Map<string, CandidateRow>();
+  const addCandidates = (rows: CandidateRow[]) => {
+    for (const r of rows) {
+      if (r.id !== target.id && !candidates.has(r.id)) {
+        candidates.set(r.id, r);
+      }
+    }
+  };
+
+  const ftsCandStmt = db.prepare(
+    `SELECT b.id, b.bill_number, b.session, b.primary_author, b.title, b.summary, b.stage,
+            b.subjects_json, b.statute_codes, b.full_text
+     FROM bills_fts
+     JOIN bills b ON b.id = bills_fts.bill_id
+     WHERE bills_fts MATCH ? AND b.id != ?
+     ORDER BY CASE WHEN b.session = ? THEN 0 ELSE 1 END ASC, bm25(bills_fts) ASC
+     LIMIT ?`
+  );
+
+  // Pool A: Exact amended statute sections (highest precision across all 61k+ bills)
+  const sectionNums = targetCites.sections
+    .map((s) => s.match(/§\s*([0-9A-Za-z.-]+)/)?.[1])
+    .filter((v): v is string => Boolean(v))
+    .slice(0, 4);
+  for (const secNum of sectionNums) {
+    try {
+      const ftsSec = `"${secNum.replace(/"/g, '')}"`;
+      addCandidates(ftsCandStmt.all(ftsSec, target.id, target.session, 60) as CandidateRow[]);
+    } catch {
+      // ignore malformed token
+    }
+  }
+
+  // Pool B1: Quoted phrases from caption (e.g. "Confederate Heroes Day")
+  for (const phrase of targetQuoted.slice(0, 3)) {
+    try {
+      const safePhrase = `"${phrase.replace(/"/g, '').trim()}"`;
+      addCandidates(ftsCandStmt.all(safePhrase, target.id, target.session, 40) as CandidateRow[]);
+    } catch {
+      // ignore
+    }
+  }
+
+  // Pool B2: Distinctive caption tokens via BM25 across the full archive
+  if (targetCaptionTokens.length >= 2) {
+    const queryTerms = targetCaptionTokens.slice(0, 8).join(' OR ');
+    const safeFts = buildSafeFtsQuery(queryTerms);
+    if (safeFts) {
+      try {
+        addCandidates(ftsCandStmt.all(safeFts, target.id, target.session, 45) as CandidateRow[]);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // Pool C: Same primary author across sessions (catches iterative/re-filed bills)
+  if (target.primary_author && target.primary_author !== 'Unassigned') {
+    const authorRows = db
+      .prepare(
+        `SELECT id, bill_number, session, primary_author, title, summary, stage,
+                subjects_json, statute_codes, full_text
+         FROM bills
+         WHERE primary_author = ? AND id != ?
+         ORDER BY last_action_date DESC
+         LIMIT 40`
+      )
+      .all(target.primary_author, target.id) as CandidateRow[];
+    addCandidates(authorRows);
+  }
 
   const overlaps: KeywordOverlapMatch[] = [];
-  for (const o of others) {
-    const tokens = extractBillTokens(o);
-    const shared = tokens.filter((t) => targetTokens.has(t));
-    if (shared.length >= 3) {
+  const normAuthor = (target.primary_author || '').trim().toLowerCase();
+
+  for (const o of candidates.values()) {
+    let score = 0;
+    const reasons: string[] = [];
+
+    const oBody = `${o.title}\n${o.full_text || ''}`;
+    const oBodyLower = oBody.toLowerCase();
+    const oCites = extractStatuteSectionCitations(oBody);
+
+    // 1. Shared exact statute sections (+38 each, capped at 76)
+    const sharedSections = oCites.sections.filter((s) => targetSections.has(s));
+    if (sharedSections.length > 0) {
+      score += Math.min(76, sharedSections.length * 38);
+      reasons.push(`Same statute: ${sharedSections.slice(0, 2).join(', ')}`);
+    } else {
+      const sharedChapters = oCites.chapters.filter((c) => targetChapters.has(c));
+      if (sharedChapters.length > 0) {
+        score += Math.min(28, sharedChapters.length * 14);
+        reasons.push(`Same chapter: ${sharedChapters[0]}`);
+      }
+    }
+
+    // 2. Shared quoted phrase from target caption (+32)
+    const matchedPhrases = targetQuoted.filter((p) => oBodyLower.includes(p.toLowerCase()));
+    if (matchedPhrases.length > 0) {
+      score += 32;
+      reasons.push(`Phrase: "${matchedPhrases[0]}"`);
+    }
+
+    // 3. Replicated / near-identical caption similarity (+25..45)
+    const oCaptionTokens = extractCaptionTokens(o.title);
+    const sharedCapTokens = oCaptionTokens.filter((t) => targetCaptionSet.has(t));
+    const capUnion = new Set([...targetCaptionTokens, ...oCaptionTokens]).size;
+    const capJaccard = capUnion > 0 ? sharedCapTokens.length / capUnion : 0;
+    if (sharedCapTokens.length >= 2 && capJaccard >= 0.35) {
+      score += Math.round(20 + capJaccard * 25);
+      reasons.push(capJaccard >= 0.7 ? 'Replicated caption' : 'Similar caption');
+    }
+
+    // 4. Copied statutory clauses (5-word shingles tested against full candidate text, +18..40)
+    let sharedShingleCount = 0;
+    if (targetShingles.size > 0 && o.full_text) {
+      const oNorm = o.full_text
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ');
+      let checked = 0;
+      for (const sh of targetShingles) {
+        if (++checked > 140) break;
+        if (oNorm.includes(sh)) sharedShingleCount++;
+      }
+      if (sharedShingleCount >= 2) {
+        score += Math.min(40, 14 + sharedShingleCount * 4);
+        reasons.push(`Copied text (${sharedShingleCount} clauses)`);
+      }
+    }
+
+    // 5. Clean shared topic terms (no boilerplate/stopwords, +6 each capped at 24)
+    const oTokens = extractBillTokens(o);
+    const sharedTerms = oTokens.filter((t) => targetTokens.has(t));
+    if (sharedTerms.length > 0) {
+      score += Math.min(24, sharedTerms.length * 6);
+    }
+
+    // 6. Same primary author bonus (+12) ONLY when backed by a substantive signal
+    const hasSubstantiveMatch =
+      sharedSections.length > 0 ||
+      matchedPhrases.length > 0 ||
+      sharedShingleCount >= 2 ||
+      capJaccard >= 0.35 ||
+      sharedTerms.length >= 2;
+
+    if (
+      hasSubstantiveMatch &&
+      normAuthor &&
+      normAuthor !== 'unassigned' &&
+      (o.primary_author || '').trim().toLowerCase() === normAuthor
+    ) {
+      score += 12;
+      reasons.push(`Same author (${o.primary_author})`);
+    }
+
+    // 7. Same-session boost (+15) when a substantive match exists
+    if (hasSubstantiveMatch && o.session === target.session) {
+      score += 15;
+      reasons.push(`Same session (${o.session})`);
+    }
+
+    const meetsQualityGate =
+      score >= 24 &&
+      (sharedSections.length > 0 ||
+        matchedPhrases.length > 0 ||
+        sharedShingleCount >= 2 ||
+        capJaccard >= 0.35 ||
+        sharedTerms.length >= 3);
+
+    if (meetsQualityGate) {
+      if (reasons.length === 0 && sharedTerms.length > 0) {
+        reasons.push(`Shared terms: ${sharedTerms.slice(0, 4).join(', ')}`);
+      }
       overlaps.push({
         billId: o.id,
         billNumber: o.bill_number,
         session: o.session,
         title: o.title,
         stage: o.stage,
-        sharedKeywords: shared.slice(0, 6),
-        overlapScore: shared.length,
+        primaryAuthor: o.primary_author,
+        sharedKeywords: sharedTerms.slice(0, 6),
+        overlapScore: score,
+        weightedScore: score,
+        matchReasons: reasons.slice(0, 4),
       });
     }
   }
-  return overlaps.sort((a, b) => b.overlapScore - a.overlapScore).slice(0, 6);
+
+  return overlaps
+    .sort((a, b) => (b.weightedScore ?? b.overlapScore) - (a.weightedScore ?? a.overlapScore))
+    .slice(0, 12);
 }
 
 const OVERVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -741,7 +1003,7 @@ apiRouter.get('/bills/:id', (req, res) => {
       `SELECT id, bill_id AS billId, version_code AS versionCode, version_label AS versionLabel,
               amendment_number AS amendmentNumber, sponsor, filed_date AS filedDate, disposition,
               yea_votes AS yeaVotes, nay_votes AS nayVotes, pnv_votes AS pnvVotes, summary,
-              full_text AS fullText, sort_order AS sortOrder
+              full_text AS fullText, full_text_html AS fullTextHtml, sort_order AS sortOrder
        FROM amendments
        WHERE bill_id = ?
        ORDER BY sort_order ASC, filed_date ASC`
@@ -879,7 +1141,8 @@ apiRouter.get('/bills/:id', (req, res) => {
 
   res.json({
     ...bill,
-    fullText: row.full_text,
+    fullText: safeStr(row.full_text),
+    fullTextHtml: safeStr(row.full_text_html),
     amendments,
     actions,
     links,
@@ -898,6 +1161,25 @@ apiRouter.get('/bills/:id', (req, res) => {
     aiBriefModel: savedBrief?.model || '',
     aiBriefUpdatedAt: savedBrief?.updatedAt || '',
   });
+});
+
+apiRouter.post('/bills/:id/fetch-redline', async (req, res) => {
+  try {
+    const result = await fetchAndStoreBillRedlineHtml(req.params.id);
+    if (!result.fullTextHtml) {
+      return res.status(404).json({ error: 'No HTML bill text found on TLO FTP for this bill.' });
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to fetch TLO redline HTML',
+    });
+  }
+});
+
+apiRouter.post('/statutes/backfill-codes', (_req, res) => {
+  const updated = backfillAllBillStatuteCodes();
+  res.json({ ok: true, updated });
 });
 
 // 4. Ingest / Add Bill Record into SQLite FTS5

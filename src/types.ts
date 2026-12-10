@@ -105,6 +105,7 @@ export interface BillAmendment {
   pnvVotes: number;
   summary: string;
   fullText: string;
+  fullTextHtml?: string;
   sortOrder: number;
   snippet?: string;
 }
@@ -136,8 +137,11 @@ export interface KeywordOverlapMatch {
   session: string;
   title: string;
   stage: string;
+  primaryAuthor?: string;
   sharedKeywords: string[];
   overlapScore: number;
+  weightedScore?: number;
+  matchReasons?: string[];
 }
 
 export interface WitnessRegistration {
@@ -211,6 +215,7 @@ export interface BillRelatedRule {
 
 export interface BillDetail extends BillSummary {
   fullText: string;
+  fullTextHtml?: string;
   amendments: BillAmendment[];
   actions: BillAction[];
   links: BillLink[];
