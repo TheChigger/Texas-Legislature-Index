@@ -78,9 +78,11 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
     totalPrevious: number;
   } | null>(null);
   const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState('');
 
   const [detail, setDetail] = useState<BillDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState('');
   const [dossierTab, setDossierTab] = useState<'text' | 'related' | 'history'>('text');
 
   // Saved / on-demand local LLM AI brief state
@@ -106,8 +108,12 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
       params.set('sort', query.trim() && sort === 'influence' ? 'relevance' : sort);
 
       fetch(`/api/bills?${params.toString()}`, { signal: controller.signal })
-        .then((r) => r.json())
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
         .then((data) => {
+          setListError('');
           const list: BillSummary[] = data.bills ?? [];
           setBills(list);
           setOutcomeSummary(data.outcomeSummary ?? null);
@@ -115,7 +121,10 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
             onSelectBill(list[0].id);
           }
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (err instanceof Error && err.name === 'AbortError') return;
+          setListError(err instanceof Error ? err.message : 'Failed to load bills');
+        })
         .finally(() => setLoadingList(false));
     }, 140);
 
@@ -132,13 +141,17 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
       return;
     }
     setLoadingDetail(true);
+    setDetailError('');
     setAiBrief('');
     setAiBriefModel('');
     setAiBriefUpdatedAt('');
     setAiError('');
     setShowAiDrawer(false);
     fetch(`/api/bills/${encodeURIComponent(billId)}`)
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((data: BillDetail) => {
         setDetail(data);
         if (data.aiBrief) {
@@ -148,7 +161,10 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
           setShowAiDrawer(true);
         }
       })
-      .catch(() => setDetail(null))
+      .catch((err) => {
+        setDetail(null);
+        setDetailError(err instanceof Error ? err.message : 'Failed to load bill dossier');
+      })
       .finally(() => setLoadingDetail(false));
   };
 
@@ -712,7 +728,18 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
             );
           })()}
 
-          {bills.length === 0 && !loadingList ? (
+          {listError ? (
+            <div className="p-6 text-center space-y-2.5 flex-1 flex flex-col items-center justify-center">
+              <p className="text-xs text-[#991B1B]">Could not load bills ({listError}).</p>
+              <button
+                type="button"
+                onClick={onDataMutated}
+                className="px-3 py-1.5 text-xs font-medium border border-[#FECACA] bg-[#FEF2F2] text-[#991B1B] rounded cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : bills.length === 0 && !loadingList ? (
             <div className="p-8 text-center space-y-3 flex-1 flex flex-col items-center justify-center">
               <p className="text-sm text-[#57534E]">
                 No Texas bills matched your keyword expression or chamber filter.
@@ -820,11 +847,22 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
 
         {/* Right 7 cols: Full Broadsheet Bill Dossier */}
         <div className="lg:col-span-7 border border-[#DFD9CE] bg-[#FFFFFF] lg:min-h-[640px]">
-          {loadingDetail ? (
+          {detailError ? (
+            <div className="p-8 bg-[#FEF2F2] text-xs text-[#991B1B] flex items-center justify-between gap-3">
+              <span>Could not load bill dossier ({detailError}).</span>
+              <button
+                type="button"
+                onClick={() => loadBillDetail(selectedBillId)}
+                className="px-3 py-1 bg-[#FFFFFF] border border-[#FECACA] rounded font-medium cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : loadingDetail ? (
             <div className="p-8 text-sm text-[#57534E]">Loading legislative dossier...</div>
           ) : !detail ? (
             <div className="p-8 text-sm text-[#57534E]">
-              Select a bill from the keyword ledger to inspect its statutory text, amendments, and cross-bill links.
+              Select a bill from the keyword ledger to inspect its proposed bill text, versions, and related bills.
             </div>
           ) : (
             <div>

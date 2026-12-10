@@ -58,8 +58,8 @@ const EXAMPLE_QUESTIONS: Array<{ label: string; question: string }> = [
     question: 'How do the 2026 Texas Democratic and Republican platforms compare on public education and vouchers?',
   },
   {
-    label: 'Platform RILE & Wordscores',
-    question: 'What are the MARPOR RILE scores for the 2026 Texas party platforms and which bills align most strongly via Wordscores?',
+    label: 'Election Holiday Precedent',
+    question: 'What bills across past sessions proposed changing Confederate Heroes Day or adding Election Day as a state holiday?',
   },
 ];
 

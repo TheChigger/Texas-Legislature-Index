@@ -114,53 +114,6 @@ export const RedlineDiffPane: React.FC<RedlineDiffPaneProps> = ({
               </span>
             </div>
           </div>
-          {diff.wordscoresShift && (
-            <div className="pt-1.5 border-t border-[#EAE4D9] flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <span>
-                Wordscores Shift:{' '}
-                <strong className="text-[#181715]">
-                  {diff.wordscoresShift.fromScore > 0 ? '+' : ''}
-                  {diff.wordscoresShift.fromScore.toFixed(2)} →{' '}
-                  {diff.wordscoresShift.toScore > 0 ? '+' : ''}
-                  {diff.wordscoresShift.toScore.toFixed(2)}
-                </strong>{' '}
-                (
-                <span
-                  className={
-                    diff.wordscoresShift.delta < -0.04
-                      ? 'text-[#1E3A5F] font-semibold'
-                      : diff.wordscoresShift.delta > 0.04
-                        ? 'text-[#991B1B] font-semibold'
-                        : 'text-[#57534E]'
-                  }
-                >
-                  Δ {diff.wordscoresShift.delta > 0 ? '+' : ''}
-                  {diff.wordscoresShift.delta.toFixed(2)}
-                </span>
-                {' · '}
-                {diff.wordscoresShift.confidenceTier} overlap)
-              </span>
-              {(diff.wordscoresShift.addedTermsDem.length > 0 ||
-                diff.wordscoresShift.addedTermsRep.length > 0) && (
-                <span className="text-[#78716C] truncate max-w-md">
-                  Added terms:{' '}
-                  {diff.wordscoresShift.addedTermsDem.length > 0 && (
-                    <span className="text-[#1E3A5F]">
-                      D[{diff.wordscoresShift.addedTermsDem.map((t) => t.term).join(', ')}]
-                    </span>
-                  )}
-                  {diff.wordscoresShift.addedTermsDem.length > 0 &&
-                    diff.wordscoresShift.addedTermsRep.length > 0 &&
-                    ' · '}
-                  {diff.wordscoresShift.addedTermsRep.length > 0 && (
-                    <span className="text-[#991B1B]">
-                      R[{diff.wordscoresShift.addedTermsRep.map((t) => t.term).join(', ')}]
-                    </span>
-                  )}
-                </span>
-              )}
-            </div>
-          )}
         </div>
       )}
 

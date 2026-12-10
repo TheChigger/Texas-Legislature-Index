@@ -1,7 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Header, type ActiveView } from './components/Header.tsx';
 import { LegislationView } from './components/LegislationView.tsx';
-import { TimelineView } from './components/TimelineView.tsx';
 import { PoliticiansView } from './components/PoliticiansView.tsx';
 import { NetworkMapView } from './components/NetworkMapView.tsx';
 import { AmendmentsView } from './components/AmendmentsView.tsx';
@@ -17,13 +16,52 @@ import { NewAlertModal } from './components/NewAlertModal.tsx';
 import { ShortcutsModal } from './components/ShortcutsModal.tsx';
 import type { OverviewResponse, PoliticianSummary } from './types.ts';
 
+const VALID_VIEWS = new Set<ActiveView>([
+  'legislation',
+  'research',
+  'politicians',
+  'receptivity',
+  'network',
+  'amendments',
+  'statutes',
+  'rules',
+  'platforms',
+  'alerts',
+]);
+
+function readUrlState(): {
+  view: ActiveView;
+  session: string;
+  billId: string;
+  politicianId: string;
+  ruleId: string;
+} {
+  const params = new URLSearchParams(window.location.search);
+  const rawView = (params.get('view') || 'legislation') as ActiveView;
+  const view: ActiveView = VALID_VIEWS.has(rawView) ? rawView : 'legislation';
+  return {
+    view,
+    session: (params.get('session') || '').trim(),
+    billId: (params.get('bill') || '').trim(),
+    politicianId: (params.get('politician') || '').trim(),
+    ruleId: (params.get('rule') || '').trim(),
+  };
+}
+
 export default function App() {
-  const [activeView, setActiveView] = useState<ActiveView>('legislation');
-  const [activeSession, setActiveSession] = useState<string>('');
+  const initialUrl = readUrlState();
+  const [activeView, setActiveView] = useState<ActiveView>(initialUrl.view);
+  const [visitedViews, setVisitedViews] = useState<Set<ActiveView>>(
+    () => new Set([initialUrl.view])
+  );
+  const [activeSession, setActiveSession] = useState<string>(initialUrl.session);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [selectedBillId, setSelectedBillId] = useState<string>('89R-HB2');
-  const [selectedPoliticianId, setSelectedPoliticianId] = useState<string>('pol-buckley');
-  const [selectedRuleId, setSelectedRuleId] = useState<string>('');
+  const [overviewError, setOverviewError] = useState<string>('');
+  const [selectedBillId, setSelectedBillId] = useState<string>(initialUrl.billId);
+  const [selectedPoliticianId, setSelectedPoliticianId] = useState<string>(
+    initialUrl.politicianId || 'pol-buckley'
+  );
+  const [selectedRuleId, setSelectedRuleId] = useState<string>(initialUrl.ruleId);
   const [networkFocusId, setNetworkFocusId] = useState<string>('');
   const [refreshSignal, setRefreshSignal] = useState<number>(0);
 
@@ -32,28 +70,80 @@ export default function App() {
   const [showNewAlertModal, setShowNewAlertModal] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
 
+  const isRestoringFromPopState = useRef(false);
   const triggerRefresh = () => setRefreshSignal((n) => n + 1);
+
+  // Track visited views so switching tabs preserves local search/filter/scroll state
+  useEffect(() => {
+    setVisitedViews((prev) => {
+      if (prev.has(activeView)) return prev;
+      const next = new Set(prev);
+      next.add(activeView);
+      return next;
+    });
+  }, [activeView]);
+
+  // Sync active view, session, and selected entity to the browser URL
+  useEffect(() => {
+    if (isRestoringFromPopState.current) {
+      isRestoringFromPopState.current = false;
+      return;
+    }
+    const params = new URLSearchParams();
+    if (activeView !== 'legislation') params.set('view', activeView);
+    if (activeSession) params.set('session', activeSession);
+    if (activeView === 'legislation' && selectedBillId) params.set('bill', selectedBillId);
+    if (activeView === 'politicians' && selectedPoliticianId) {
+      params.set('politician', selectedPoliticianId);
+    }
+    if (activeView === 'rules' && selectedRuleId) params.set('rule', selectedRuleId);
+
+    const qs = params.toString();
+    const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (nextUrl !== currentUrl) {
+      window.history.pushState(null, '', nextUrl);
+    }
+  }, [activeView, activeSession, selectedBillId, selectedPoliticianId, selectedRuleId]);
+
+  // Restore state on browser Back / Forward
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readUrlState();
+      isRestoringFromPopState.current = true;
+      setActiveView(next.view);
+      setActiveSession(next.session);
+      if (next.billId) setSelectedBillId(next.billId);
+      if (next.politicianId) setSelectedPoliticianId(next.politicianId);
+      if (next.ruleId) setSelectedRuleId(next.ruleId);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   useEffect(() => {
     const VIEW_KEYS: Record<string, ActiveView> = {
       '1': 'legislation',
       '2': 'research',
-      '3': 'timeline',
-      '4': 'politicians',
-      '5': 'receptivity',
-      '6': 'network',
-      '7': 'amendments',
-      '8': 'statutes',
-      '9': 'rules',
+      '3': 'politicians',
+      '4': 'receptivity',
+      '5': 'network',
+      '6': 'amendments',
+      '7': 'statutes',
+      '8': 'rules',
+      '9': 'platforms',
       '0': 'alerts',
     };
 
     const focusPrimarySearch = () => {
       const tryFocus = () => {
-        const el = document.querySelector<HTMLInputElement>('[data-global-search="true"]');
-        if (el) {
-          el.focus();
-          el.select();
+        const inputs = Array.from(
+          document.querySelectorAll<HTMLInputElement>('[data-global-search="true"]')
+        );
+        const visible = inputs.find((el) => el.offsetParent !== null);
+        if (visible) {
+          visible.focus();
+          visible.select();
           return true;
         }
         return false;
@@ -134,9 +224,6 @@ export default function App() {
       } else if (lower === 'k') {
         e.preventDefault();
         window.dispatchEvent(new CustomEvent('capitol:step-item', { detail: { delta: -1 } }));
-      } else if (lower === 'p') {
-        e.preventDefault();
-        setActiveView('platforms');
       } else if (VIEW_KEYS[e.key]) {
         e.preventDefault();
         setActiveView(VIEW_KEYS[e.key]);
@@ -147,13 +234,23 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [showTloModal, showNewBillModal, showNewAlertModal, showShortcutsModal]);
 
-  useEffect(() => {
+  const loadOverview = () => {
+    setOverviewError('');
     const params = new URLSearchParams();
     if (activeSession) params.set('session', activeSession);
     fetch(`/api/overview?${params.toString()}`)
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((data: OverviewResponse) => setOverview(data))
-      .catch(() => {});
+      .catch((err) =>
+        setOverviewError(err instanceof Error ? err.message : 'Unable to reach backend API')
+      );
+  };
+
+  useEffect(() => {
+    loadOverview();
   }, [activeSession, refreshSignal]);
 
   const handleOpenBill = (billId: string) => {
@@ -255,57 +352,68 @@ export default function App() {
               )}
               <span aria-hidden="true">·</span>
               <span>{overview.totals.politicians} Legislators</span>
-              <span aria-hidden="true">·</span>
-              <span>${(overview.totals.contributionsTotal / 1000000).toFixed(2)}M PAC Ledger</span>
             </div>
           )}
         </div>
       </div>
 
+      {overviewError && (
+        <div className="max-w-[1440px] w-full mx-auto px-6 pt-4">
+          <div className="p-3 bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] flex items-center justify-between gap-3 rounded">
+            <span>Failed to load archive overview ({overviewError}).</span>
+            <button
+              type="button"
+              onClick={loadOverview}
+              className="px-2.5 py-1 bg-[#FFFFFF] border border-[#FECACA] rounded font-medium hover:bg-[#FEE2E2] cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6">
-        {activeView === 'legislation' && (
-          <LegislationView
-            overview={overview}
-            activeSession={activeSession}
-            selectedBillId={selectedBillId}
-            onSelectBill={setSelectedBillId}
-            onInspectPoliticianName={handleOpenPoliticianByName}
-            onInspectInNetwork={handleInspectInNetwork}
-            onOpenRule={handleOpenRule}
-            onOpenPlatforms={() => setActiveView('platforms')}
-            onOpenTloSync={() => setShowTloModal(true)}
-            onOpenNewBill={() => setShowNewBillModal(true)}
-            refreshSignal={refreshSignal}
-            onDataMutated={triggerRefresh}
-          />
+        {visitedViews.has('legislation') && (
+          <div className={activeView === 'legislation' ? '' : 'hidden'}>
+            <LegislationView
+              overview={overview}
+              activeSession={activeSession}
+              selectedBillId={selectedBillId}
+              onSelectBill={setSelectedBillId}
+              onInspectPoliticianName={handleOpenPoliticianByName}
+              onInspectInNetwork={handleInspectInNetwork}
+              onOpenRule={handleOpenRule}
+              onOpenPlatforms={() => setActiveView('platforms')}
+              onOpenTloSync={() => setShowTloModal(true)}
+              onOpenNewBill={() => setShowNewBillModal(true)}
+              refreshSignal={refreshSignal}
+              onDataMutated={triggerRefresh}
+            />
+          </div>
         )}
 
-        {activeView === 'research' && (
-          <ResearchDeskView
-            activeSession={activeSession}
-            onOpenBill={handleOpenBill}
-            onOpenPolitician={handleOpenPolitician}
-            onOpenTloSync={() => setShowTloModal(true)}
-          />
+        {visitedViews.has('research') && (
+          <div className={activeView === 'research' ? '' : 'hidden'}>
+            <ResearchDeskView
+              activeSession={activeSession}
+              onOpenBill={handleOpenBill}
+              onOpenPolitician={handleOpenPolitician}
+              onOpenTloSync={() => setShowTloModal(true)}
+            />
+          </div>
         )}
 
-        {activeView === 'timeline' && (
-          <TimelineView
-            activeSession={activeSession}
-            onOpenBill={handleOpenBill}
-            refreshSignal={refreshSignal}
-          />
-        )}
-
-        {activeView === 'politicians' && (
-          <PoliticiansView
-            selectedPoliticianId={selectedPoliticianId}
-            onSelectPolitician={setSelectedPoliticianId}
-            onOpenBill={handleOpenBill}
-            onInspectInNetwork={handleInspectInNetwork}
-            activeSession={activeSession}
-            onDataMutated={triggerRefresh}
-          />
+        {visitedViews.has('politicians') && (
+          <div className={activeView === 'politicians' ? '' : 'hidden'}>
+            <PoliticiansView
+              selectedPoliticianId={selectedPoliticianId}
+              onSelectPolitician={setSelectedPoliticianId}
+              onOpenBill={handleOpenBill}
+              onInspectInNetwork={handleInspectInNetwork}
+              activeSession={activeSession}
+              onDataMutated={triggerRefresh}
+            />
+          </div>
         )}
 
         {activeView === 'network' && (
@@ -319,64 +427,73 @@ export default function App() {
           />
         )}
 
-        {activeView === 'amendments' && (
-          <AmendmentsView
-            activeSession={activeSession}
-            onOpenBill={handleOpenBill}
-          />
+        {visitedViews.has('amendments') && (
+          <div className={activeView === 'amendments' ? '' : 'hidden'}>
+            <AmendmentsView activeSession={activeSession} onOpenBill={handleOpenBill} />
+          </div>
         )}
 
-        {activeView === 'alerts' && (
-          <AlertsView
-            onNewRule={() => setShowNewAlertModal(true)}
-            onOpenBill={handleOpenBill}
-            refreshSignal={refreshSignal}
-            onAlertsUpdated={triggerRefresh}
-          />
+        {visitedViews.has('alerts') && (
+          <div className={activeView === 'alerts' ? '' : 'hidden'}>
+            <AlertsView
+              onNewRule={() => setShowNewAlertModal(true)}
+              onOpenBill={handleOpenBill}
+              refreshSignal={refreshSignal}
+              onAlertsUpdated={triggerRefresh}
+            />
+          </div>
         )}
 
-        {activeView === 'receptivity' && (
-          <ReceptivityView
-            onOpenBill={handleOpenBill}
-            onOpenPolitician={handleOpenPolitician}
-            refreshSignal={refreshSignal}
-            onDataMutated={triggerRefresh}
-          />
+        {visitedViews.has('receptivity') && (
+          <div className={activeView === 'receptivity' ? '' : 'hidden'}>
+            <ReceptivityView
+              onOpenBill={handleOpenBill}
+              onOpenPolitician={handleOpenPolitician}
+              refreshSignal={refreshSignal}
+              onDataMutated={triggerRefresh}
+            />
+          </div>
         )}
 
-        {activeView === 'statutes' && (
-          <StatutesView
-            onOpenBill={handleOpenBill}
-            refreshSignal={refreshSignal}
-            onDataMutated={triggerRefresh}
-          />
+        {visitedViews.has('statutes') && (
+          <div className={activeView === 'statutes' ? '' : 'hidden'}>
+            <StatutesView
+              onOpenBill={handleOpenBill}
+              refreshSignal={refreshSignal}
+              onDataMutated={triggerRefresh}
+            />
+          </div>
         )}
 
-        {activeView === 'rules' && (
-          <AgencyRulesView
-            selectedRuleId={selectedRuleId}
-            onSelectRule={setSelectedRuleId}
-            onOpenBill={handleOpenBill}
-            refreshSignal={refreshSignal}
-            onDataMutated={triggerRefresh}
-          />
+        {visitedViews.has('rules') && (
+          <div className={activeView === 'rules' ? '' : 'hidden'}>
+            <AgencyRulesView
+              selectedRuleId={selectedRuleId}
+              onSelectRule={setSelectedRuleId}
+              onOpenBill={handleOpenBill}
+              refreshSignal={refreshSignal}
+              onDataMutated={triggerRefresh}
+            />
+          </div>
         )}
 
-        {activeView === 'platforms' && (
-          <PlatformsView
-            activeSession={activeSession}
-            onOpenBill={handleOpenBill}
-            onOpenRule={handleOpenRule}
-            refreshSignal={refreshSignal}
-            onDataMutated={triggerRefresh}
-          />
+        {visitedViews.has('platforms') && (
+          <div className={activeView === 'platforms' ? '' : 'hidden'}>
+            <PlatformsView
+              activeSession={activeSession}
+              onOpenBill={handleOpenBill}
+              onOpenRule={handleOpenRule}
+              refreshSignal={refreshSignal}
+              onDataMutated={triggerRefresh}
+            />
+          </div>
         )}
       </main>
 
       <footer className="border-t border-[#DFD9CE] bg-[#F4F0E8]/40 mt-10">
         <div className="max-w-[1440px] mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-[#78716C]">
           <span>
-            Texas Capitol Ledger · Deterministic SQLite FTS5 Keyword Index & TLO FTP Archive (ftp://ftp.legis.state.tx.us)
+            Texas Capitol Ledger · Deterministic SQLite FTS5 Keyword Index &amp; TLO FTP Archive (ftp://ftp.legis.state.tx.us)
           </span>
           <div className="flex items-center gap-4">
             <button
