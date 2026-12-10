@@ -524,7 +524,93 @@ export function initSchema(): void {
     }
   }
 
+  // Canonicalize symmetric bill_links pairs (min(id), max(id)) and remove any duplicate edges
+  // before enforcing composite UNIQUE constraints on join tables.
+  db.exec(`
+    DELETE FROM bill_links
+    WHERE link_type IN ('Companion', 'Related Policy', 'Statutory Conflict')
+      AND source_bill_id > target_bill_id
+      AND EXISTS (
+        SELECT 1 FROM bill_links b2
+        WHERE b2.source_bill_id = bill_links.target_bill_id
+          AND b2.target_bill_id = bill_links.source_bill_id
+          AND b2.link_type = bill_links.link_type
+      );
+
+    UPDATE bill_links
+    SET source_bill_id = target_bill_id,
+        target_bill_id = source_bill_id
+    WHERE link_type IN ('Companion', 'Related Policy', 'Statutory Conflict')
+      AND source_bill_id > target_bill_id;
+
+    DELETE FROM bill_links
+    WHERE rowid NOT IN (
+      SELECT MIN(rowid) FROM bill_links GROUP BY source_bill_id, target_bill_id, link_type
+    );
+
+    DELETE FROM committee_memberships
+    WHERE rowid NOT IN (
+      SELECT MIN(rowid) FROM committee_memberships GROUP BY committee_id, politician_id, session
+    );
+
+    -- Hot query & foreign-key indexes for bills and high-row child tables
+    CREATE INDEX IF NOT EXISTS idx_bills_session_influence ON bills(session, influence_score DESC, amendment_count DESC);
+    CREATE INDEX IF NOT EXISTS idx_bills_influence ON bills(influence_score DESC, amendment_count DESC);
+    CREATE INDEX IF NOT EXISTS idx_bills_session_stage ON bills(session, stage);
+    CREATE INDEX IF NOT EXISTS idx_bills_last_action_date ON bills(last_action_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_bills_fiscal_status ON bills(fiscal_status);
+    CREATE INDEX IF NOT EXISTS idx_bills_primary_author ON bills(primary_author);
+
+    CREATE INDEX IF NOT EXISTS idx_bill_actions_bill ON bill_actions(bill_id, action_date ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_amendments_bill ON amendments(bill_id, sort_order ASC);
+    CREATE INDEX IF NOT EXISTS idx_witnesses_bill ON witness_registrations(bill_id);
+    CREATE INDEX IF NOT EXISTS idx_constituent_comm_bill ON constituent_communications(bill_id);
+    CREATE INDEX IF NOT EXISTS idx_constituent_comm_pol ON constituent_communications(politician_id);
+
+    CREATE INDEX IF NOT EXISTS idx_bill_links_source ON bill_links(source_bill_id);
+    CREATE INDEX IF NOT EXISTS idx_bill_links_target ON bill_links(target_bill_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_bill_links_unique ON bill_links(source_bill_id, target_bill_id, link_type);
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_committee_memberships_unique ON committee_memberships(committee_id, politician_id, session);
+    CREATE INDEX IF NOT EXISTS idx_committee_memberships_pol ON committee_memberships(politician_id);
+
+    CREATE INDEX IF NOT EXISTS idx_votes_bill ON votes(bill_id);
+    CREATE INDEX IF NOT EXISTS idx_votes_pol ON votes(politician_id);
+    CREATE INDEX IF NOT EXISTS idx_contributions_pol ON contributions(politician_id);
+    CREATE INDEX IF NOT EXISTS idx_contributions_donor ON contributions(donor_id);
+    CREATE INDEX IF NOT EXISTS idx_alert_events_bill ON alert_events(bill_id);
+    CREATE INDEX IF NOT EXISTS idx_alert_events_unread ON alert_events(is_read);
+    CREATE INDEX IF NOT EXISTS idx_politicians_short_chamber ON politicians(LOWER(short_name), chamber);
+  `);
+
   cleanExistingIndexedHtml();
+}
+
+const SYMMETRIC_BILL_LINK_TYPES = new Set(['Companion', 'Related Policy', 'Statutory Conflict']);
+
+/**
+ * Normalizes bill link direction for symmetric link types so A<->B is always stored
+ * once as (min(A, B), max(A, B)), preventing mirrored duplicate edges.
+ */
+export function canonicalizeBillLinkPair(
+  sourceBillId: string,
+  targetBillId: string,
+  linkType: string
+): [string, string] {
+  if (SYMMETRIC_BILL_LINK_TYPES.has(linkType) && sourceBillId > targetBillId) {
+    return [targetBillId, sourceBillId];
+  }
+  return [sourceBillId, targetBillId];
+}
+
+let dbMutationVersion = 0;
+
+export function bumpDbMutationVersion(): void {
+  dbMutationVersion += 1;
+}
+
+export function getDbMutationVersion(): number {
+  return dbMutationVersion;
 }
 
 export function syncRuleFts(ruleId: string): void {

@@ -2,6 +2,8 @@ import * as ftp from 'basic-ftp';
 import { Writable } from 'stream';
 import {
   backfillPoliticiansFromBills,
+  bumpDbMutationVersion,
+  canonicalizeBillLinkPair,
   db,
   evaluateAlertRules,
   normalizeIsoDate,
@@ -603,22 +605,63 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
     `SELECT last_action, last_action_date, amendment_count FROM bills WHERE id = ?`
   );
   const upsertBillStmt = db.prepare(
-    `INSERT OR REPLACE INTO bills (
+    `INSERT INTO bills (
       id, session, bill_number, chamber, title, summary, statute_codes, status, stage,
       primary_author, coauthors_json, sponsors_json, cosponsors_json, committees_json,
       subjects_json, last_action, last_action_date, filed_date, source, full_text
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      session = excluded.session,
+      bill_number = excluded.bill_number,
+      chamber = excluded.chamber,
+      title = excluded.title,
+      summary = excluded.summary,
+      statute_codes = excluded.statute_codes,
+      status = excluded.status,
+      stage = excluded.stage,
+      primary_author = excluded.primary_author,
+      coauthors_json = excluded.coauthors_json,
+      sponsors_json = excluded.sponsors_json,
+      cosponsors_json = excluded.cosponsors_json,
+      committees_json = excluded.committees_json,
+      subjects_json = excluded.subjects_json,
+      last_action = excluded.last_action,
+      last_action_date = excluded.last_action_date,
+      filed_date = excluded.filed_date,
+      source = excluded.source,
+      full_text = CASE
+        WHEN length(excluded.full_text) >= length(bills.full_text) OR excluded.full_text != excluded.title
+        THEN excluded.full_text
+        ELSE bills.full_text
+      END`
   );
   const deleteActionsStmt = db.prepare(`DELETE FROM bill_actions WHERE bill_id = ?`);
   const insertActionStmt = db.prepare(
-    `INSERT OR REPLACE INTO bill_actions (id, bill_id, action_date, action_number, description)
-     VALUES (?, ?, ?, ?, ?)`
+    `INSERT INTO bill_actions (id, bill_id, action_date, action_number, description)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       action_date = excluded.action_date,
+       action_number = excluded.action_number,
+       description = excluded.description`
   );
   const upsertAmendStmt = db.prepare(
-    `INSERT OR REPLACE INTO amendments (
+    `INSERT INTO amendments (
       id, bill_id, version_code, version_label, amendment_number, sponsor, filed_date,
       disposition, yea_votes, nay_votes, pnv_votes, summary, full_text, sort_order
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      version_code = excluded.version_code,
+      version_label = excluded.version_label,
+      amendment_number = excluded.amendment_number,
+      sponsor = excluded.sponsor,
+      filed_date = excluded.filed_date,
+      disposition = excluded.disposition,
+      yea_votes = excluded.yea_votes,
+      nay_votes = excluded.nay_votes,
+      pnv_votes = excluded.pnv_votes,
+      summary = excluded.summary,
+      full_text = excluded.full_text,
+      sort_order = excluded.sort_order`
   );
   const checkBillExistsStmt = db.prepare(`SELECT id FROM bills WHERE id = ?`);
   const insertLinkStmt = db.prepare(
@@ -627,14 +670,32 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
   );
   const deleteWitnessesStmt = db.prepare(`DELETE FROM witness_registrations WHERE bill_id = ? AND source LIKE 'TLO FTP%'`);
   const insertWitnessStmt = db.prepare(
-    `INSERT OR REPLACE INTO witness_registrations
+    `INSERT INTO witness_registrations
      (id, bill_id, chamber, committee_name, hearing_date, witness_name, affiliation, is_citizen_self, position, testified, source)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       chamber = excluded.chamber,
+       committee_name = excluded.committee_name,
+       hearing_date = excluded.hearing_date,
+       witness_name = excluded.witness_name,
+       affiliation = excluded.affiliation,
+       is_citizen_self = excluded.is_citizen_self,
+       position = excluded.position,
+       testified = excluded.testified,
+       source = excluded.source`
   );
   const upsertDocStmt = db.prepare(
-    `INSERT OR REPLACE INTO bill_documents
+    `INSERT INTO bill_documents
      (id, bill_id, doc_type, version_code, version_label, title, summary, full_text, source)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       doc_type = excluded.doc_type,
+       version_code = excluded.version_code,
+       version_label = excluded.version_label,
+       title = excluded.title,
+       summary = excluded.summary,
+       full_text = excluded.full_text,
+       source = excluded.source`
   );
 
   const getTextBucket = createBucketIndexCache(session, 'billtext/html');
@@ -767,10 +828,11 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
       for (const compNum of payload.companionNums) {
         const targetId = `${session}-${compNum.replace(/\s+/g, '')}`;
         if (targetId !== payload.billId && checkBillExistsStmt.get(targetId)) {
+          const [canonSrc, canonTgt] = canonicalizeBillLinkPair(payload.billId, targetId, 'Companion');
           const info = insertLinkStmt.run(
-            `lnk-${payload.billId}-${targetId}`,
-            payload.billId,
-            targetId,
+            `lnk-${canonSrc}-${canonTgt}`,
+            canonSrc,
+            canonTgt,
             new Date().toISOString()
           );
           addedLinks += info.changes;
@@ -1206,6 +1268,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
     if (job) {
       job.alertsTriggered += finalAlerts;
     }
+    bumpDbMutationVersion();
   }
 
   return {
@@ -1537,6 +1600,7 @@ export async function syncLegislatorsFromTloFtp(
   if (db.open) {
     commitTx();
     createdCount += backfillPoliticiansFromBills();
+    bumpDbMutationVersion();
   }
 
   return {

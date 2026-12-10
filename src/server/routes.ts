@@ -1,8 +1,11 @@
 import { Router } from 'express';
 import {
   buildSafeFtsQuery,
+  bumpDbMutationVersion,
+  canonicalizeBillLinkPair,
   db,
   evaluateAlertRules,
+  getDbMutationVersion,
   isProceduralCommittee,
   normalizeIsoDate,
   recomputeBillMetrics,
@@ -81,6 +84,18 @@ import type {
 
 export const apiRouter = Router();
 
+// Automatically invalidate cached aggregate views whenever a mutating API call succeeds
+apiRouter.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.on('finish', () => {
+      if (res.statusCode < 400) {
+        bumpDbMutationVersion();
+      }
+    });
+  }
+  next();
+});
+
 apiRouter.get('/health', (_req, res) => {
   try {
     db.prepare('SELECT 1 AS ok').get();
@@ -120,7 +135,8 @@ interface RawBillRow {
   amendment_count: number;
   action_count: number;
   source: string;
-  full_text: string;
+  full_text?: string;
+  link_count?: number;
   fiscal_status?: string | null;
   biennial_gr_impact?: number | null;
   five_year_gr_impact?: number | null;
@@ -215,10 +231,51 @@ function computeBillOutcome(
   return { outcome: 'Failed', outcomeDetail: 'Failed · Died in Filing' };
 }
 
+const BILL_LIST_COLUMNS = `
+  b.id, b.session, b.bill_number, b.chamber, b.title, b.summary, b.statute_codes,
+  b.status, b.stage, b.primary_author, b.coauthors_json, b.sponsors_json,
+  b.cosponsors_json, b.committees_json, b.subjects_json, b.last_action,
+  b.last_action_date, b.filed_date, b.influence_score, b.influence_breakdown_json,
+  b.momentum_label, b.bipartisan_index, b.amendment_count, b.action_count, b.source,
+  b.fiscal_status, b.biennial_gr_impact, b.five_year_gr_impact,
+  b.five_year_all_funds_impact, b.fte_change, b.local_gov_impact,
+  b.fiscal_note_version, b.fiscal_summary,
+  (SELECT COUNT(*) FROM bill_links l WHERE l.source_bill_id = b.id OR l.target_bill_id = b.id) AS link_count
+`;
+
+const BILL_OUTCOME_SQL = `
+  CASE
+    WHEN b.stage = 'Vetoed'
+      OR (
+        LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%vetoed%'
+        AND LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) NOT LIKE '%signed by the governor%'
+        AND LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) NOT LIKE '%line-item veto%'
+      )
+      THEN 'Vetoed'
+    WHEN b.stage IN ('Signed', 'Enrolled')
+      OR LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%signed by the governor%'
+      OR LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%filed without the governor%'
+      OR LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%filed with the secretary of state%'
+      OR LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%effective on%'
+      OR LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%effective immediately%'
+      OR LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%became law%'
+      OR LOWER(COALESCE(b.stage, '') || ' ' || COALESCE(b.status, '') || ' ' || COALESCE(b.last_action, '')) LIKE '%enacted%'
+      THEN 'Passed'
+    WHEN CAST(b.session AS INTEGER) > 0 AND CAST(b.session AS INTEGER) < 90
+      THEN 'Failed'
+    ELSE 'Active'
+  END
+`;
+
 function mapBillRow(row: RawBillRow): BillSummary {
-  const linkCountRow = db
-    .prepare(`SELECT COUNT(*) AS c FROM bill_links WHERE source_bill_id = ? OR target_bill_id = ?`)
-    .get(row.id, row.id) as { c: number };
+  const linkCount =
+    row.link_count !== undefined && row.link_count !== null
+      ? Number(row.link_count)
+      : (
+          db
+            .prepare(`SELECT COUNT(*) AS c FROM bill_links WHERE source_bill_id = ? OR target_bill_id = ?`)
+            .get(row.id, row.id) as { c: number }
+        ).c;
 
   const committees = JSON.parse(safeStr(row.committees_json, '[]')) as BillSummary['committees'];
   const session = safeStr(row.session);
@@ -259,7 +316,7 @@ function mapBillRow(row: RawBillRow): BillSummary {
     bipartisanIndex: Number(row.bipartisan_index) || 0,
     amendmentCount: Number(row.amendment_count) || 0,
     actionCount: Number(row.action_count) || 0,
-    linkCount: linkCountRow.c,
+    linkCount,
     source: safeStr(row.source),
     fiscalImpact: {
       status: safeStr(row.fiscal_status) as FiscalStatus,
@@ -347,9 +404,19 @@ function computeKeywordOverlaps(billId: string): KeywordOverlapMatch[] {
   return overlaps.sort((a, b) => b.overlapScore - a.overlapScore).slice(0, 6);
 }
 
+const OVERVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
+const overviewCache = new Map<string, { version: number; expiresAt: number; payload: Record<string, unknown> }>();
+
 // 1. Overview, Influential Legislation & Multi-Session Keyword Trends
 apiRouter.get('/overview', (req, res) => {
   const sessionFilter = String(req.query.session ?? '').trim();
+  const cacheKey = sessionFilter || '__ALL__';
+  const currentVersion = getDbMutationVersion();
+  const nowMs = Date.now();
+  const cached = overviewCache.get(cacheKey);
+  if (cached && cached.version === currentVersion && cached.expiresAt > nowMs) {
+    return res.json(cached.payload);
+  }
 
   const totals = {
     bills: (db.prepare(`SELECT COUNT(*) AS c FROM bills`).get() as { c: number }).c,
@@ -374,9 +441,10 @@ apiRouter.get('/overview', (req, res) => {
 
   const influentialRows = db
     .prepare(
-      `SELECT * FROM bills
-       ${sessionFilter ? 'WHERE session = ?' : ''}
-       ORDER BY influence_score DESC, amendment_count DESC
+      `SELECT ${BILL_LIST_COLUMNS}
+       FROM bills b
+       ${sessionFilter ? 'WHERE b.session = ?' : ''}
+       ORDER BY b.influence_score DESC, b.amendment_count DESC
        LIMIT 6`
     )
     .all(...(sessionFilter ? [sessionFilter] : [])) as RawBillRow[];
@@ -392,23 +460,29 @@ apiRouter.get('/overview', (req, res) => {
   const trackedSessions = ['87R', '88R', '89R', '891', '90R'];
   const keywordTrends: KeywordTrendSeries[] = trendQueries.map((tq) => {
     const fts = buildSafeFtsQuery(tq.query);
+    const countsBySess = new Map<string, number>();
     let totalHits = 0;
-    const bySession = trackedSessions.map((sess) => {
-      try {
-        const row = db
-          .prepare(
-            `SELECT COUNT(*) AS c
-             FROM bills_fts
-             JOIN bills b ON b.id = bills_fts.bill_id
-             WHERE bills_fts MATCH ? AND b.session = ?`
-          )
-          .get(fts, sess) as { c: number };
-        totalHits += row.c;
-        return { session: sess, count: row.c };
-      } catch {
-        return { session: sess, count: 0 };
+    try {
+      const grouped = db
+        .prepare(
+          `SELECT b.session, COUNT(*) AS c
+           FROM bills_fts
+           JOIN bills b ON b.id = bills_fts.bill_id
+           WHERE bills_fts MATCH ? AND b.session IN ('87R', '88R', '89R', '891', '90R')
+           GROUP BY b.session`
+        )
+        .all(fts) as Array<{ session: string; c: number }>;
+      for (const g of grouped) {
+        countsBySess.set(g.session, g.c);
+        totalHits += g.c;
       }
-    });
+    } catch {
+      // ignore invalid FTS expression
+    }
+    const bySession = trackedSessions.map((sess) => ({
+      session: sess,
+      count: countsBySess.get(sess) ?? 0,
+    }));
     const recentCount = bySession[bySession.length - 1].count + bySession[bySession.length - 3].count;
     return {
       keyword: tq.keyword,
@@ -422,7 +496,10 @@ apiRouter.get('/overview', (req, res) => {
   // Committee throughput / bottlenecks
   const committeeMap = new Map<string, { name: string; chamber: Chamber; referred: number; reported: number }>();
   const allBills = db
-    .prepare(`SELECT committees_json FROM bills ${sessionFilter ? 'WHERE session = ?' : ''}`)
+    .prepare(
+      `SELECT committees_json FROM bills
+       WHERE committees_json != '[]' ${sessionFilter ? 'AND session = ?' : ''}`
+    )
     .all(...(sessionFilter ? [sessionFilter] : [])) as Array<{ committees_json: string }>;
 
   for (const row of allBills) {
@@ -452,16 +529,23 @@ apiRouter.get('/overview', (req, res) => {
       passageRate: c.referred > 0 ? Math.round((c.reported / c.referred) * 100) : 0,
     }));
 
-  // Deterministic top keyword index across bills
+  // Deterministic top keyword index (excluding TLO boilerplate summary)
   const tokenFreq = new Map<string, number>();
-  const billTexts = db.prepare(`SELECT title, summary, subjects_json, statute_codes FROM bills`).all() as Array<{
+  const billTexts = db
+    .prepare(
+      `SELECT title, subjects_json, statute_codes
+       FROM bills
+       ${sessionFilter ? 'WHERE session = ?' : ''}
+       ORDER BY influence_score DESC
+       LIMIT 6000`
+    )
+    .all(...(sessionFilter ? [sessionFilter] : [])) as Array<{
     title: string;
-    summary: string;
     subjects_json: string;
     statute_codes: string;
   }>;
   for (const b of billTexts) {
-    for (const tok of extractBillTokens(b)) {
+    for (const tok of extractBillTokens({ ...b, summary: '' })) {
       tokenFreq.set(tok, (tokenFreq.get(tok) ?? 0) + 1);
     }
   }
@@ -470,14 +554,22 @@ apiRouter.get('/overview', (req, res) => {
     .slice(0, 12)
     .map(([term, billCount]) => ({ term, billCount }));
 
-  res.json({
+  const payload = {
     totals,
     sessions,
     influentialBills: influentialRows.map(mapBillRow),
     keywordTrends,
     committeeBottlenecks,
     topKeywords,
+  };
+
+  overviewCache.set(cacheKey, {
+    version: currentVersion,
+    expiresAt: nowMs + OVERVIEW_CACHE_TTL_MS,
+    payload,
   });
+
+  res.json(payload);
 });
 
 // 2. Full-Text Keyword Legislation Search & Filters
@@ -535,69 +627,70 @@ apiRouter.get('/bills', (req, res) => {
               ? 'bm25(bills_fts) ASC, b.influence_score DESC'
               : 'b.influence_score DESC, b.amendment_count DESC';
 
-  const finalizeResponse = (allRows: RawBillRow[], queryUsed: string) => {
-    let passed = 0;
-    let failed = 0;
-    let vetoed = 0;
-    let active = 0;
-    const filteredRows: RawBillRow[] = [];
-
-    for (const r of allRows) {
-      let commCount = 0;
-      try {
-        commCount = (JSON.parse(safeStr(r.committees_json, '[]')) as unknown[]).length;
-      } catch {
-        commCount = 0;
-      }
-      const { outcome } = computeBillOutcome(
-        safeStr(r.session),
-        r.stage,
-        safeStr(r.status),
-        safeStr(r.last_action),
-        commCount
-      );
-      if (outcome === 'Passed') passed++;
-      else if (outcome === 'Failed') failed++;
-      else if (outcome === 'Vetoed') vetoed++;
-      else active++;
-
-      if (!outcomeFilter || outcome === outcomeFilter) {
-        if (filteredRows.length < limit) {
-          filteredRows.push(r);
-        }
-      }
-    }
-
-    const totalPrevious = passed + failed + vetoed;
-    return res.json({
-      bills: filteredRows.map(mapBillRow),
-      queryUsed,
-      outcomeSummary: {
-        passed,
-        failed,
-        vetoed,
-        active,
-        totalPrevious,
-      },
-    });
+  const runOutcomeSummarySql = (fromAndWhereSql: string, sqlParams: Array<string | number>) => {
+    const counts = db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN outcome = 'Passed' THEN 1 ELSE 0 END) AS passed,
+           SUM(CASE WHEN outcome = 'Failed' THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN outcome = 'Vetoed' THEN 1 ELSE 0 END) AS vetoed,
+           SUM(CASE WHEN outcome = 'Active' THEN 1 ELSE 0 END) AS active
+         FROM (
+           SELECT ${BILL_OUTCOME_SQL} AS outcome
+           ${fromAndWhereSql}
+         )`
+      )
+      .get(...sqlParams) as {
+      passed: number | null;
+      failed: number | null;
+      vetoed: number | null;
+      active: number | null;
+    };
+    const passed = Number(counts?.passed ?? 0);
+    const failed = Number(counts?.failed ?? 0);
+    const vetoed = Number(counts?.vetoed ?? 0);
+    const active = Number(counts?.active ?? 0);
+    return {
+      passed,
+      failed,
+      vetoed,
+      active,
+      totalPrevious: passed + failed + vetoed,
+    };
   };
 
   if (q) {
     const safeFts = buildSafeFtsQuery(q);
     if (safeFts) {
       try {
-        const sql = `
-          SELECT b.*,
-                 snippet(bills_fts, -1, '<mark class="fts-hit">', '</mark>', ' … ', 20) AS snippet,
-                 bm25(bills_fts) AS rank
+        const baseFromWhere = `
           FROM bills_fts
           JOIN bills b ON b.id = bills_fts.bill_id
           WHERE bills_fts MATCH ?
           ${where.length ? 'AND ' + where.join(' AND ') : ''}
-          ORDER BY ${orderClause}
         `;
-        const rows = db.prepare(sql).all(safeFts, ...params) as RawBillRow[];
-        return finalizeResponse(rows, safeFts);
+        const baseParams: Array<string | number> = [safeFts, ...params];
+        const outcomeSummary = runOutcomeSummarySql(baseFromWhere, baseParams);
+
+        const listWhereExtra = outcomeFilter ? `AND (${BILL_OUTCOME_SQL}) = ?` : '';
+        const listParams = outcomeFilter ? [...baseParams, outcomeFilter, limit] : [...baseParams, limit];
+        const rows = db
+          .prepare(
+            `SELECT ${BILL_LIST_COLUMNS},
+                    snippet(bills_fts, -1, '<mark class="fts-hit">', '</mark>', ' … ', 20) AS snippet,
+                    bm25(bills_fts) AS rank
+             ${baseFromWhere}
+             ${listWhereExtra}
+             ORDER BY ${orderClause}
+             LIMIT ?`
+          )
+          .all(...listParams) as RawBillRow[];
+
+        return res.json({
+          bills: rows.map(mapBillRow),
+          queryUsed: safeFts,
+          outcomeSummary,
+        });
       } catch {
         // Fallback to LIKE if FTS syntax is unusual
       }
@@ -606,14 +699,35 @@ apiRouter.get('/bills', (req, res) => {
     params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
   }
 
-  const sql = `
-    SELECT b.*
+  const nonFtsOrder =
+    orderClause === 'bm25(bills_fts) ASC, b.influence_score DESC'
+      ? 'b.influence_score DESC, b.amendment_count DESC'
+      : orderClause;
+  const baseFromWhere = `
     FROM bills b
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    ORDER BY ${orderClause === 'bm25(bills_fts) ASC, b.influence_score DESC' ? 'b.influence_score DESC' : orderClause}
   `;
-  const rows = db.prepare(sql).all(...params) as RawBillRow[];
-  return finalizeResponse(rows, q);
+  const outcomeSummary = runOutcomeSummarySql(baseFromWhere, params);
+
+  const listWhereExtra = outcomeFilter
+    ? `${where.length ? 'AND' : 'WHERE'} (${BILL_OUTCOME_SQL}) = ?`
+    : '';
+  const listParams = outcomeFilter ? [...params, outcomeFilter, limit] : [...params, limit];
+  const rows = db
+    .prepare(
+      `SELECT ${BILL_LIST_COLUMNS}
+       ${baseFromWhere}
+       ${listWhereExtra}
+       ORDER BY ${nonFtsOrder}
+       LIMIT ?`
+    )
+    .all(...listParams) as RawBillRow[];
+
+  return res.json({
+    bills: rows.map(mapBillRow),
+    queryUsed: q,
+    outcomeSummary,
+  });
 });
 
 // 3. Single Bill Dossier
@@ -1038,15 +1152,25 @@ apiRouter.post('/links', (req, res) => {
   if (!sourceBillId || !targetBillId || sourceBillId === targetBillId) {
     return res.status(400).json({ error: 'Valid distinct sourceBillId and targetBillId are required' });
   }
+  const [canonSrc, canonTgt] = canonicalizeBillLinkPair(String(sourceBillId), String(targetBillId), String(linkType));
   const id = `lnk-${Date.now()}`;
+  const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO bill_links (id, source_bill_id, target_bill_id, link_type, notes, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(id, sourceBillId, targetBillId, linkType, notes, new Date().toISOString());
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(source_bill_id, target_bill_id, link_type) DO UPDATE SET
+       notes = CASE WHEN length(excluded.notes) > 0 THEN excluded.notes ELSE bill_links.notes END`
+  ).run(id, canonSrc, canonTgt, linkType, notes, now);
 
-  recomputeBillMetrics(sourceBillId);
-  recomputeBillMetrics(targetBillId);
-  res.status(201).json({ id });
+  const saved = db
+    .prepare(
+      `SELECT id FROM bill_links WHERE source_bill_id = ? AND target_bill_id = ? AND link_type = ?`
+    )
+    .get(canonSrc, canonTgt, linkType) as { id: string } | undefined;
+
+  recomputeBillMetrics(canonSrc);
+  recomputeBillMetrics(canonTgt);
+  res.status(201).json({ id: saved?.id ?? id });
 });
 
 apiRouter.delete('/links/:id', (req, res) => {
@@ -2195,7 +2319,7 @@ apiRouter.post('/bills/:id/ai-brief', async (req, res) => {
       `Bill: ${row.session} ${row.bill_number} — ${row.title}`,
       `Author: ${row.primary_author} | Stage: ${row.stage} | Status: ${row.status}`,
       `Summary: ${row.summary}`,
-      `Excerpt: ${row.full_text.slice(0, 2800)}`,
+      `Excerpt: ${safeStr(row.full_text).slice(0, 2800)}`,
       amendments.length
         ? `Amendments: ${amendments.map((a) => `${a.version_label} (${a.disposition}): ${a.summary}`).join(' | ')}`
         : '',
