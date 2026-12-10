@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Search, Share2, FileSpreadsheet, RefreshCw } from 'lucide-react';
 import type { PoliticianDetail, PoliticianSummary } from '../types.ts';
 import { OutcomeIndicator } from './OutcomeIndicator.tsx';
@@ -39,6 +39,9 @@ export const PoliticiansView: React.FC<PoliticiansViewProps> = ({
     }
   }, [activeSession]);
 
+  const selectedPolIdRef = useRef(selectedPoliticianId);
+  selectedPolIdRef.current = selectedPoliticianId;
+
   useEffect(() => {
     const params = new URLSearchParams();
     if (query.trim()) params.set('q', query.trim());
@@ -50,7 +53,7 @@ export const PoliticiansView: React.FC<PoliticiansViewProps> = ({
       .then((data) => {
         const list: PoliticianSummary[] = data.politicians ?? [];
         setPoliticians(list);
-        if (list.length > 0 && (!selectedPoliticianId || !list.some((p) => p.id === selectedPoliticianId))) {
+        if (list.length > 0 && !selectedPolIdRef.current) {
           onSelectPolitician(list[0].id);
         }
       })

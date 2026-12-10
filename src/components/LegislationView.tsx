@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Search,
   Share2,
@@ -92,6 +92,9 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
   const [aiBriefUpdatedAt, setAiBriefUpdatedAt] = useState<string>('');
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState('');
+  const selectedBillIdRef = useRef(selectedBillId);
+  selectedBillIdRef.current = selectedBillId;
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   // Fetch filtered FTS5 bills
   useEffect(() => {
@@ -117,7 +120,7 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
           const list: BillSummary[] = data.bills ?? [];
           setBills(list);
           setOutcomeSummary(data.outcomeSummary ?? null);
-          if (list.length > 0 && (!selectedBillId || !list.some((b) => b.id === selectedBillId))) {
+          if (list.length > 0 && !selectedBillIdRef.current) {
             onSelectBill(list[0].id);
           }
         })
@@ -136,10 +139,13 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
 
   // Fetch active bill dossier
   const loadBillDetail = (billId: string) => {
+    detailAbortRef.current?.abort();
     if (!billId) {
       setDetail(null);
       return;
     }
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     setLoadingDetail(true);
     setDetailError('');
     setAiBrief('');
@@ -147,12 +153,13 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
     setAiBriefUpdatedAt('');
     setAiError('');
     setShowAiDrawer(false);
-    fetch(`/api/bills/${encodeURIComponent(billId)}`)
+    fetch(`/api/bills/${encodeURIComponent(billId)}`, { signal: controller.signal })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
       })
       .then((data: BillDetail) => {
+        if (controller.signal.aborted) return;
         setDetail(data);
         if (data.aiBrief) {
           setAiBrief(data.aiBrief);
@@ -162,10 +169,13 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
         }
       })
       .catch((err) => {
+        if (err instanceof Error && err.name === 'AbortError') return;
         setDetail(null);
         setDetailError(err instanceof Error ? err.message : 'Failed to load bill dossier');
       })
-      .finally(() => setLoadingDetail(false));
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingDetail(false);
+      });
   };
 
   useEffect(() => {
