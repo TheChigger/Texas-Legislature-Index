@@ -13,8 +13,11 @@ import { cancelTloSyncJob, getLatestRunningTloSyncJob } from './src/server/tloFt
 
 async function startServer() {
   initSchema();
+  const skipSeedOnExisting = dbExistedBeforeOpen && process.env.SKIP_SEED_ON_EXISTING_DB === 'true';
   seedDatabaseIfEmpty();
-  seedSupplementalFiscalNotes();
+  if (!skipSeedOnExisting) {
+    seedSupplementalFiscalNotes();
+  }
   const bpBackfilled = backfillBipartisanIndices();
   if (bpBackfilled > 0) {
     console.log(`Computed bipartisan_index for ${bpBackfilled} indexed bill(s)`);
@@ -23,7 +26,7 @@ async function startServer() {
   if (fiscalBackfilled > 0) {
     console.log(`Parsed LBB fiscal impact for ${fiscalBackfilled} bill(s)`);
   }
-  const rulesSeeded = seedAgencyRulesIfEmpty();
+  const rulesSeeded = skipSeedOnExisting ? 0 : seedAgencyRulesIfEmpty();
   const ruleLinks = relinkAllRulesToBills();
   if (rulesSeeded > 0 || ruleLinks > 0) {
     console.log(`Texas Register rules ready (${rulesSeeded} seeded, ${ruleLinks} bill link(s) created)`);

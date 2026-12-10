@@ -628,41 +628,36 @@ networkRouter.get('/receptivity', (_req, res) => {
     .all() as Array<{ billId: string; vol: number }>;
   const commByBill = new Map(commByBillRows.map((r) => [r.billId, r.vol]));
 
-  // 1. Committee Receptivity Rankings (pre-aggregated via bill_committees + witness_registrations)
-  const committees = db
-    .prepare(
-      `SELECT c.id, c.name, c.chamber, p.name AS chairName
-       FROM committees c
-       LEFT JOIN politicians p ON p.id = c.chair_id`
-    )
-    .all() as Array<{ id: string; name: string; chamber: Chamber; chairName: string | null }>;
-
+  // 1. Committee Receptivity Rankings (derived from real TLO bill_committees + witness_registrations)
   const comBillStatsRows = db
     .prepare(
-      `SELECT LOWER(bc.committee_name) AS comKey,
+      `SELECT bc.committee_name AS name,
+              bc.chamber AS chamber,
               COUNT(*) AS referredBills,
               SUM(CASE WHEN b.amendment_count >= 2 THEN 1 ELSE 0 END) AS revisedAfterHearing
        FROM bill_committees bc
        JOIN bills b ON b.id = bc.bill_id
-       GROUP BY LOWER(bc.committee_name)`
+       GROUP BY bc.committee_name, bc.chamber
+       HAVING COUNT(*) >= 25`
     )
-    .all() as Array<{ comKey: string; referredBills: number; revisedAfterHearing: number }>;
-  const comBillStats = new Map(comBillStatsRows.map((r) => [r.comKey, r]));
+    .all() as Array<{ name: string; chamber: Chamber; referredBills: number; revisedAfterHearing: number }>;
 
   const comWitStatsRows = db
     .prepare(
       `SELECT LOWER(committee_name) AS comKey,
+              chamber,
               COUNT(*) AS totalWit,
               COALESCE(SUM(is_citizen_self), 0) AS citizenSelf
        FROM witness_registrations
-       GROUP BY LOWER(committee_name)`
+       GROUP BY LOWER(committee_name), chamber`
     )
-    .all() as Array<{ comKey: string; totalWit: number; citizenSelf: number }>;
-  const comWitStats = new Map(comWitStatsRows.map((r) => [r.comKey, r]));
+    .all() as Array<{ comKey: string; chamber: Chamber; totalWit: number; citizenSelf: number }>;
+  const comWitStats = new Map(comWitStatsRows.map((r) => [`${r.chamber}::${r.comKey}`, r]));
 
   const comStalledOppRows = db
     .prepare(
       `SELECT LOWER(bc.committee_name) AS comKey,
+              bc.chamber AS chamber,
               COUNT(DISTINCT bc.bill_id) AS stalledWithOpp
        FROM bill_committees bc
        JOIN bills b ON b.id = bc.bill_id
@@ -673,10 +668,10 @@ networkRouter.get('/receptivity', (_req, res) => {
              AND LOWER(w.committee_name) = LOWER(bc.committee_name)
              AND w.position = 'Against'
          )
-       GROUP BY LOWER(bc.committee_name)`
+       GROUP BY LOWER(bc.committee_name), bc.chamber`
     )
-    .all() as Array<{ comKey: string; stalledWithOpp: number }>;
-  const comStalledOpp = new Map(comStalledOppRows.map((r) => [r.comKey, r.stalledWithOpp]));
+    .all() as Array<{ comKey: string; chamber: Chamber; stalledWithOpp: number }>;
+  const comStalledOpp = new Map(comStalledOppRows.map((r) => [`${r.chamber}::${r.comKey}`, r.stalledWithOpp]));
 
   const comCommRows = db
     .prepare(
@@ -688,34 +683,35 @@ networkRouter.get('/receptivity', (_req, res) => {
     .all() as Array<{ comKey: string; vol: number }>;
   const comComm = new Map(comCommRows.map((r) => [r.comKey, r.vol]));
 
-  const committeeRows = committees
+  const committeeRows = comBillStatsRows
+    .filter((c) => !isProceduralCommittee(c.name))
     .map((c) => {
-      const key = c.name.toLowerCase();
-      const bStat = comBillStats.get(key);
-      const referredBills = bStat?.referredBills ?? 0;
-      const revisedAfterHearing = bStat?.revisedAfterHearing ?? 0;
+      const nameLower = c.name.toLowerCase();
+      const chKey = `${c.chamber}::${nameLower}`;
+      const referredBills = c.referredBills;
+      const revisedAfterHearing = c.revisedAfterHearing;
 
-      const wStat = comWitStats.get(key);
+      const wStat = comWitStats.get(chKey);
       const totalWit = wStat?.totalWit ?? 0;
       const citizenSelfWitnesses = wStat?.citizenSelf ?? 0;
       const orgWitnesses = Math.max(0, totalWit - citizenSelfWitnesses);
-      const stalledWithOpposition = comStalledOpp.get(key) ?? 0;
-      const constituentVolume = comComm.get(key) ?? 0;
+      const stalledWithOpposition = comStalledOpp.get(chKey) ?? 0;
+      const constituentVolume = comComm.get(nameLower) ?? 0;
 
-      const revRatio = referredBills > 0 ? (revisedAfterHearing / referredBills) * 45 : 0;
-      const citizenRatio = totalWit > 0 ? (citizenSelfWitnesses / totalWit) * 30 : 0;
-      const outreachFactor = Math.min(25, Math.round(constituentVolume / 120));
+      const revRatio = referredBills > 0 ? (revisedAfterHearing / referredBills) * 55 : 0;
+      const citizenRatio = totalWit > 0 ? (citizenSelfWitnesses / totalWit) * 35 : 0;
+      const outreachFactor = Math.min(10, Math.round(constituentVolume / 100));
       const receptivityScore = Number(Math.min(100, revRatio + citizenRatio + outreachFactor).toFixed(1));
 
-      let postureLabel = 'Procedural Gatekeeper';
-      if (receptivityScore >= 65) postureLabel = 'High Post-Hearing Revision';
-      else if (receptivityScore >= 40) postureLabel = 'Moderately Responsive';
+      let postureLabel = 'Low Post-Hearing Revision';
+      if (receptivityScore >= 50) postureLabel = 'High Post-Hearing Revision';
+      else if (receptivityScore >= 30) postureLabel = 'Moderately Responsive';
 
       return {
-        committeeId: c.id,
+        committeeId: `com-${c.chamber.toLowerCase()}-${nameLower.replace(/[^a-z0-9]+/g, '-')}`,
         name: c.name,
         chamber: c.chamber,
-        chairName: c.chairName || 'Chair Unassigned',
+        chairName: `${c.chamber} Standing Committee`,
         referredBills,
         revisedAfterHearing,
         stalledWithOpposition,
@@ -808,7 +804,7 @@ networkRouter.get('/receptivity', (_req, res) => {
       const constituentContacts = commByPol.get(p.id) ?? 0;
 
       const donorStat = donorStatsByPol.get(p.id);
-      const topDonorSector = donorStat?.topSector ?? 'Unitemized';
+      const topDonorSector = donorStat?.topSector ?? 'No TEC Data';
       const topSectorSharePct =
         donorStat && donorStat.totalItemized > 0
           ? Math.round((donorStat.topAmount / donorStat.totalItemized) * 100)
@@ -817,16 +813,15 @@ networkRouter.get('/receptivity', (_req, res) => {
       const score = Number(
         Math.min(
           100,
-          crossAislePct * 0.45 +
-            Math.min(30, constituentContacts / 50) +
-            Math.min(25, citizenWitnessExposure * 4) +
-            (100 - topSectorSharePct) * 0.15
+          crossAislePct * 0.35 +
+            Math.min(25, constituentContacts / 50) +
+            Math.min(60, Math.round(Math.log2(citizenWitnessExposure + 1) * 6.5))
         ).toFixed(1)
       );
 
-      let responsivenessSignal = 'Party-Aligned Posture';
-      if (score >= 50) responsivenessSignal = 'High Constituent & Cross-Aisle Signal';
-      else if (score >= 30) responsivenessSignal = 'Balanced Hearing Exposure';
+      let responsivenessSignal = 'Limited Hearing Data';
+      if (score >= 45) responsivenessSignal = 'High Citizen Hearing Exposure';
+      else if (score >= 25) responsivenessSignal = 'Moderate Hearing Exposure';
 
       return {
         politicianId: p.id,
