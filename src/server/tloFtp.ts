@@ -11,6 +11,7 @@ import {
   refreshSessionCounts,
   syncAmendmentFts,
   syncBillFts,
+  syncBillNormalizedRelations,
   upsertLegislatorRecord,
 } from './db.ts';
 import { decodeHtmlEntities, htmlToCleanPlainText, tloBillHtmlToRedlineHtml } from './textClean.ts';
@@ -62,7 +63,14 @@ export type TloSyncJobStatus =
   | 'syncing'
   | 'completed'
   | 'cancelled'
+  | 'interrupted'
   | 'error';
+
+export interface TloSyncErrorEntry {
+  billNumber: string;
+  error: string;
+  timestamp: string;
+}
 
 export interface TloSyncJob {
   id: string;
@@ -89,6 +97,7 @@ export interface TloSyncJob {
   linksCreated: number;
   alertsTriggered: number;
   recentBills: Array<{ id: string; billNumber: string; title: string; stage: string }>;
+  recentErrors: TloSyncErrorEntry[];
   error: string | null;
   sourceHost: string;
 }
@@ -113,7 +122,168 @@ function serializeJob(job: InternalJobState): TloSyncJob {
   return {
     ...pub,
     recentBills: [...pub.recentBills],
+    recentErrors: [...pub.recentErrors],
   };
+}
+
+function persistTloSyncJob(job: TloSyncJob): void {
+  if (!db.open) return;
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO tlo_sync_jobs (
+        id, job_type, session, mode, status, phase, started_at, finished_at,
+        total_count, processed_count, ingested_count, skipped_count, failed_count,
+        error, details_json, recent_errors_json
+      ) VALUES (?, 'ftp_sync', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      job.id,
+      job.session,
+      job.mode,
+      job.status,
+      job.phase,
+      job.startedAt,
+      job.finishedAt,
+      job.totalDiscovered,
+      job.processedCount,
+      job.ingestedCount,
+      job.skippedCount,
+      job.failedCount,
+      job.error,
+      JSON.stringify({
+        billTypes: job.billTypes,
+        includeBillText: job.includeBillText,
+        includeWitnesses: job.includeWitnesses,
+        includeDocuments: job.includeDocuments,
+        skipUnchanged: job.skipUnchanged,
+        concurrency: job.concurrency,
+        amendmentsIngested: job.amendmentsIngested,
+        witnessesIngested: job.witnessesIngested,
+        documentsIngested: job.documentsIngested,
+        linksCreated: job.linksCreated,
+        alertsTriggered: job.alertsTriggered,
+        recentBills: job.recentBills.slice(0, 15),
+        sourceHost: job.sourceHost,
+      }),
+      JSON.stringify(job.recentErrors.slice(0, 50))
+    );
+  } catch (err) {
+    console.warn('[TLO Sync] Failed to persist job state:', err instanceof Error ? err.message : err);
+  }
+}
+
+interface PersistedTloJobRow {
+  id: string;
+  job_type: string;
+  session: string;
+  mode: string;
+  status: string;
+  phase: string;
+  started_at: string;
+  finished_at: string | null;
+  total_count: number;
+  processed_count: number;
+  ingested_count: number;
+  skipped_count: number;
+  failed_count: number;
+  error: string | null;
+  details_json: string;
+  recent_errors_json: string;
+}
+
+function hydratePersistedTloJob(row: PersistedTloJobRow): TloSyncJob {
+  let details: Record<string, unknown> = {};
+  let recentErrors: TloSyncErrorEntry[] = [];
+  try {
+    details = JSON.parse(row.details_json || '{}') as Record<string, unknown>;
+  } catch {
+    details = {};
+  }
+  try {
+    recentErrors = JSON.parse(row.recent_errors_json || '[]') as TloSyncErrorEntry[];
+  } catch {
+    recentErrors = [];
+  }
+  return {
+    id: row.id,
+    session: row.session,
+    mode: row.mode === 'batch' ? 'batch' : 'full',
+    billTypes: Array.isArray(details.billTypes)
+      ? (details.billTypes as TloBillType[])
+      : ['house_bills', 'senate_bills'],
+    includeBillText: details.includeBillText !== false,
+    includeWitnesses: details.includeWitnesses !== false,
+    includeDocuments: details.includeDocuments !== false,
+    skipUnchanged: details.skipUnchanged !== false,
+    concurrency: Number(details.concurrency ?? 4) || 4,
+    status: row.status as TloSyncJobStatus,
+    phase: row.phase,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    totalDiscovered: row.total_count,
+    processedCount: row.processed_count,
+    ingestedCount: row.ingested_count,
+    skippedCount: row.skipped_count,
+    failedCount: row.failed_count,
+    amendmentsIngested: Number(details.amendmentsIngested ?? 0) || 0,
+    witnessesIngested: Number(details.witnessesIngested ?? 0) || 0,
+    documentsIngested: Number(details.documentsIngested ?? 0) || 0,
+    linksCreated: Number(details.linksCreated ?? 0) || 0,
+    alertsTriggered: Number(details.alertsTriggered ?? 0) || 0,
+    recentBills: Array.isArray(details.recentBills)
+      ? (details.recentBills as TloSyncJob['recentBills'])
+      : [],
+    recentErrors,
+    error: row.error,
+    sourceHost: typeof details.sourceHost === 'string' ? details.sourceHost : 'ftp://ftp.legis.state.tx.us',
+  };
+}
+
+export function listTloSyncJobHistory(limit = 20): Array<{
+  id: string;
+  jobType: string;
+  session: string;
+  mode: string;
+  status: string;
+  phase: string;
+  startedAt: string;
+  finishedAt: string | null;
+  totalCount: number;
+  processedCount: number;
+  ingestedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  error: string | null;
+  recentErrors: TloSyncErrorEntry[];
+}> {
+  const rows = db
+    .prepare(`SELECT * FROM tlo_sync_jobs ORDER BY started_at DESC LIMIT ?`)
+    .all(Math.min(Math.max(limit, 1), 100)) as PersistedTloJobRow[];
+
+  return rows.map((r) => {
+    let recentErrors: TloSyncErrorEntry[] = [];
+    try {
+      recentErrors = JSON.parse(r.recent_errors_json || '[]') as TloSyncErrorEntry[];
+    } catch {
+      recentErrors = [];
+    }
+    return {
+      id: r.id,
+      jobType: r.job_type,
+      session: r.session,
+      mode: r.mode,
+      status: r.status,
+      phase: r.phase,
+      startedAt: r.started_at,
+      finishedAt: r.finished_at,
+      totalCount: r.total_count,
+      processedCount: r.processed_count,
+      ingestedCount: r.ingested_count,
+      skippedCount: r.skipped_count,
+      failedCount: r.failed_count,
+      error: r.error,
+      recentErrors,
+    };
+  });
 }
 
 function parseWitnessListHtml(
@@ -219,18 +389,24 @@ function decodeXmlEntities(str: string): string {
   return decodeHtmlEntities(str);
 }
 
+function unwrapXmlCdata(raw: string): string {
+  const trimmed = raw.trim();
+  const cdataMatch = trimmed.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
+  return cdataMatch ? cdataMatch[1].trim() : decodeHtmlEntities(trimmed);
+}
+
 function extractTag(xml: string, tag: string): string {
-  const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i');
+  const regex = new RegExp(`<(?:[a-z0-9_-]+:)?${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[a-z0-9_-]+:)?${tag}\\s*>`, 'i');
   const m = xml.match(regex);
-  return m ? decodeHtmlEntities(m[1].trim()) : '';
+  return m ? unwrapXmlCdata(m[1]) : '';
 }
 
 function extractAllTags(xml: string, tag: string): string[] {
-  const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'gi');
+  const regex = new RegExp(`<(?:[a-z0-9_-]+:)?${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[a-z0-9_-]+:)?${tag}\\s*>`, 'gi');
   const results: string[] = [];
   let m: RegExpExecArray | null;
   while ((m = regex.exec(xml)) !== null) {
-    results.push(decodeHtmlEntities(m[1].trim()));
+    results.push(unwrapXmlCdata(m[1]));
   }
   return results;
 }
@@ -712,6 +888,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
   const getFiscalBucket = createBucketIndexCache(session, 'fiscalnotes/html');
 
   const ingestedBills: Array<{ id: string; billNumber: string; title: string; stage: string }> = [];
+  const ingestedBillIds: string[] = [];
   let ingestedCount = 0;
   let skippedCount = 0;
   let failedCount = 0;
@@ -1218,6 +1395,7 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
           });
 
           ingestedCount++;
+          ingestedBillIds.push(billId);
           amendmentsIngested += versionRows.length;
           witnessesIngested += witnessRows.length;
           documentsIngested += documentRows.length;
@@ -1234,6 +1412,9 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
             job.processedCount = processedCount;
             job.recentBills.unshift(summaryEntry);
             if (job.recentBills.length > 25) job.recentBills.length = 25;
+            if (ingestedCount % 25 === 0) {
+              persistTloSyncJob(job);
+            }
             if (ingestedCount % 100 === 0) {
               refreshSessionCounts();
               job.phase = `Syncing ${processedCount.toLocaleString()} / ${finalQueue.length.toLocaleString()} bills (${workerCount} FTP workers)…`;
@@ -1244,12 +1425,24 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
           } else {
             ingestedBills.push(summaryEntry);
           }
-        } catch {
+        } catch (err) {
           failedCount++;
           processedCount++;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const billLabel = item.fileName.replace(/\.xml$/i, '');
+          console.warn(`[TLO Sync] Failed to ingest ${session} ${billLabel}:`, errMsg);
           if (job) {
             job.failedCount = failedCount;
             job.processedCount = processedCount;
+            job.recentErrors.unshift({
+              billNumber: billLabel,
+              error: errMsg.slice(0, 240),
+              timestamp: new Date().toISOString(),
+            });
+            if (job.recentErrors.length > 50) job.recentErrors.length = 50;
+            if (failedCount % 5 === 0) {
+              persistTloSyncJob(job);
+            }
           }
         }
       }
@@ -1268,6 +1461,9 @@ async function runConcurrentTloSync(params: CoreIngestParams): Promise<TloSyncRe
   if (db.open) {
     db.prepare(`UPDATE sessions SET synced_at = ? WHERE code = ?`).run(new Date().toISOString(), session);
     backfillPoliticiansFromBills();
+    for (const bid of ingestedBillIds) {
+      syncBillNormalizedRelations(bid);
+    }
     refreshSessionCounts();
     relinkAllRulesToBills();
     finalAlerts = evaluateAlertRules();
@@ -1377,6 +1573,7 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
     linksCreated: 0,
     alertsTriggered: 0,
     recentBills: [],
+    recentErrors: [],
     error: null,
     sourceHost: 'ftp://ftp.legis.state.tx.us',
     cancelRequested: false,
@@ -1388,6 +1585,7 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
     const oldId = jobOrder.pop();
     if (oldId) activeJobs.delete(oldId);
   }
+  persistTloSyncJob(job);
 
   void runConcurrentTloSync({
     session,
@@ -1405,14 +1603,16 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
       job.status = job.cancelRequested ? 'cancelled' : 'completed';
       job.phase = job.cancelRequested
         ? `Cancelled after ${job.ingestedCount.toLocaleString()} synced (${job.skippedCount.toLocaleString()} skipped).`
-        : `Completed ${job.session}: ${job.ingestedCount.toLocaleString()} synced, ${job.skippedCount.toLocaleString()} unchanged skipped.`;
+        : `Completed ${job.session}: ${job.ingestedCount.toLocaleString()} synced, ${job.skippedCount.toLocaleString()} unchanged skipped${job.failedCount > 0 ? `, ${job.failedCount.toLocaleString()} failed` : ''}.`;
       job.finishedAt = new Date().toISOString();
+      persistTloSyncJob(job);
     })
     .catch((err) => {
       job.status = 'error';
       job.error = err instanceof Error ? err.message : 'TLO FTP synchronization failed';
       job.phase = `Sync stopped: ${job.error}`;
       job.finishedAt = new Date().toISOString();
+      persistTloSyncJob(job);
     });
 
   return serializeJob(job);
@@ -1420,7 +1620,11 @@ export function startTloSyncJob(options: TloSyncJobOptions): TloSyncJob {
 
 export function getTloSyncJob(jobId: string): TloSyncJob | undefined {
   const job = activeJobs.get(jobId);
-  return job ? serializeJob(job) : undefined;
+  if (job) return serializeJob(job);
+  const row = db
+    .prepare(`SELECT * FROM tlo_sync_jobs WHERE id = ? AND job_type = 'ftp_sync'`)
+    .get(jobId) as PersistedTloJobRow | undefined;
+  return row ? hydratePersistedTloJob(row) : undefined;
 }
 
 export function getLatestRunningTloSyncJob(): TloSyncJob | undefined {
@@ -1437,9 +1641,14 @@ export function getLatestTloSyncJob(): TloSyncJob | undefined {
   const running = getLatestRunningTloSyncJob();
   if (running) return running;
   const firstId = jobOrder[0];
-  if (!firstId) return undefined;
-  const job = activeJobs.get(firstId);
-  return job ? serializeJob(job) : undefined;
+  if (firstId) {
+    const job = activeJobs.get(firstId);
+    if (job) return serializeJob(job);
+  }
+  const row = db
+    .prepare(`SELECT * FROM tlo_sync_jobs WHERE job_type = 'ftp_sync' ORDER BY started_at DESC LIMIT 1`)
+    .get() as PersistedTloJobRow | undefined;
+  return row ? hydratePersistedTloJob(row) : undefined;
 }
 
 export function cancelTloSyncJob(jobId: string): TloSyncJob | undefined {
@@ -1449,6 +1658,7 @@ export function cancelTloSyncJob(jobId: string): TloSyncJob | undefined {
   if (job.status === 'discovering' || job.status === 'syncing') {
     job.phase = 'Cancelling after in-flight FTP downloads finish…';
   }
+  persistTloSyncJob(job);
   return serializeJob(job);
 }
 
@@ -1898,6 +2108,40 @@ function serializeRedlineJob(job: InternalRedlineBackfillJob): RedlineBackfillJo
   return { ...pub, recentBills: [...job.recentBills] };
 }
 
+function persistRedlineJob(job: RedlineBackfillJob): void {
+  if (!db.open) return;
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO tlo_sync_jobs (
+        id, job_type, session, mode, status, phase, started_at, finished_at,
+        total_count, processed_count, ingested_count, skipped_count, failed_count,
+        error, details_json, recent_errors_json
+      ) VALUES (?, 'redline_backfill', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')`
+    ).run(
+      job.id,
+      job.session,
+      job.includeAllVersions ? 'all_versions' : 'latest_only',
+      job.status,
+      job.phase,
+      job.startedAt,
+      job.finishedAt,
+      job.totalBills,
+      job.processedBills,
+      job.updatedBills,
+      job.notFoundBills,
+      job.failedBills,
+      job.error,
+      JSON.stringify({
+        includeAllVersions: job.includeAllVersions,
+        concurrency: job.concurrency,
+        versionsUpdated: job.versionsUpdated,
+      })
+    );
+  } catch (err) {
+    console.warn('[Redline Backfill] Failed to persist job state:', err instanceof Error ? err.message : err);
+  }
+}
+
 export function getRedlineBackfillJob(): RedlineBackfillJob | null {
   return currentRedlineJob ? serializeRedlineJob(currentRedlineJob) : null;
 }
@@ -1973,6 +2217,7 @@ export function startRedlineHtmlBackfill(options: RedlineBackfillOptions = {}): 
   };
 
   currentRedlineJob = job;
+  persistRedlineJob(job);
   if (targets.length === 0) {
     return serializeRedlineJob(job);
   }
@@ -2108,6 +2353,7 @@ export function startRedlineHtmlBackfill(options: RedlineBackfillOptions = {}): 
         job.processedBills += 1;
         if (job.processedBills % 50 === 0) {
           bumpDbMutationVersion();
+          persistRedlineJob(job);
         }
         job.phase = `Backfilling ${target.session} ${target.billNumber} (${job.processedBills.toLocaleString()} / ${job.totalBills.toLocaleString()})…`;
       }
@@ -2121,11 +2367,13 @@ export function startRedlineHtmlBackfill(options: RedlineBackfillOptions = {}): 
         ? `Cancelled after ${job.updatedBills.toLocaleString()} bills updated (${job.versionsUpdated.toLocaleString()} versions).`
         : `Completed ${sessionScope}: ${job.updatedBills.toLocaleString()} bills updated (${job.versionsUpdated.toLocaleString()} versions${job.notFoundBills > 0 ? `, ${job.notFoundBills.toLocaleString()} without TLO HTML` : ''}${job.failedBills > 0 ? `, ${job.failedBills.toLocaleString()} errors` : ''}).`;
       job.finishedAt = new Date().toISOString();
+      persistRedlineJob(job);
     } catch (err) {
       job.status = 'error';
       job.error = err instanceof Error ? err.message : 'Redline HTML backfill failed';
       job.phase = `Backfill failed: ${job.error}`;
       job.finishedAt = new Date().toISOString();
+      persistRedlineJob(job);
     }
   })();
 

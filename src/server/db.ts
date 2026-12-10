@@ -502,7 +502,75 @@ export function initSchema(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_entity_scaling_type ON entity_scaling_scores(entity_type, transformed_wordscore);
+
+    -- Normalized FK join tables for bill relationships (Issue #2)
+    CREATE TABLE IF NOT EXISTS bill_sponsorships (
+      bill_id TEXT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+      politician_id TEXT NOT NULL REFERENCES politicians(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK(role IN ('primary_author', 'coauthor', 'sponsor', 'cosponsor')),
+      PRIMARY KEY (bill_id, politician_id, role)
+    );
+    CREATE INDEX IF NOT EXISTS idx_bill_sponsorships_pol ON bill_sponsorships(politician_id, role, bill_id);
+    CREATE INDEX IF NOT EXISTS idx_bill_sponsorships_bill ON bill_sponsorships(bill_id);
+
+    CREATE TABLE IF NOT EXISTS bill_committees (
+      bill_id TEXT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+      committee_name TEXT NOT NULL,
+      chamber TEXT NOT NULL,
+      committee_id TEXT REFERENCES committees(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'Pending',
+      aye_votes INTEGER NOT NULL DEFAULT 0,
+      nay_votes INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (bill_id, committee_name, chamber)
+    );
+    CREATE INDEX IF NOT EXISTS idx_bill_committees_name ON bill_committees(committee_name, chamber, bill_id);
+    CREATE INDEX IF NOT EXISTS idx_bill_committees_id ON bill_committees(committee_id);
+
+    CREATE TABLE IF NOT EXISTS bill_subjects (
+      bill_id TEXT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+      subject TEXT NOT NULL,
+      PRIMARY KEY (bill_id, subject)
+    );
+    CREATE INDEX IF NOT EXISTS idx_bill_subjects_subject ON bill_subjects(subject, bill_id);
+
+    CREATE TABLE IF NOT EXISTS bill_statute_refs (
+      bill_id TEXT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+      code TEXT NOT NULL,
+      PRIMARY KEY (bill_id, code)
+    );
+    CREATE INDEX IF NOT EXISTS idx_bill_statute_refs_code ON bill_statute_refs(code, bill_id);
+
+    -- Persistent TLO sync & redline backfill job history (Issue #10)
+    CREATE TABLE IF NOT EXISTS tlo_sync_jobs (
+      id TEXT PRIMARY KEY,
+      job_type TEXT NOT NULL DEFAULT 'ftp_sync',
+      session TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'full',
+      status TEXT NOT NULL,
+      phase TEXT NOT NULL DEFAULT '',
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      total_count INTEGER NOT NULL DEFAULT 0,
+      processed_count INTEGER NOT NULL DEFAULT 0,
+      ingested_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      recent_errors_json TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE INDEX IF NOT EXISTS idx_tlo_sync_jobs_started ON tlo_sync_jobs(started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tlo_sync_jobs_type ON tlo_sync_jobs(job_type, started_at DESC);
   `);
+
+  // Mark any previously interrupted in-flight TLO jobs cleanly on startup
+  db.prepare(
+    `UPDATE tlo_sync_jobs
+     SET status = 'interrupted',
+         phase = CASE WHEN phase != '' THEN phase || ' (interrupted by server restart)' ELSE 'Interrupted by server restart' END,
+         finished_at = COALESCE(finished_at, ?)
+     WHERE status IN ('discovering', 'syncing', 'running')`
+  ).run(new Date().toISOString());
 
   // Safe idempotent column migrations for LBB structured fiscal impact on bills
   const billCols = new Set(
@@ -1502,5 +1570,251 @@ export function cleanExistingIndexedHtml(): number {
   runTx();
   return cleanedCount;
 }
+
+interface NormalizedLookupMaps {
+  polByChamberAndShort: Map<string, string>;
+  polByShortAnyChamber: Map<string, string>;
+  polByChamberAndFull: Map<string, string>;
+  comByChamberAndName: Map<string, string>;
+}
+
+function buildNormalizedLookupMaps(): NormalizedLookupMaps {
+  const polRows = db
+    .prepare(`SELECT id, name, short_name, chamber FROM politicians`)
+    .all() as Array<{ id: string; name: string; short_name: string; chamber: string }>;
+
+  const polByChamberAndShort = new Map<string, string>();
+  const polByShortAnyChamber = new Map<string, string>();
+  const polByChamberAndFull = new Map<string, string>();
+
+  for (const p of polRows) {
+    const ch = (p.chamber || '').toLowerCase();
+    const sn = (p.short_name || '').trim().toLowerCase();
+    const fn = (p.name || '').replace(/^(rep\.|sen\.)\s*/i, '').trim().toLowerCase();
+    if (sn) {
+      polByChamberAndShort.set(`${ch}::${sn}`, p.id);
+      if (!polByShortAnyChamber.has(sn)) {
+        polByShortAnyChamber.set(sn, p.id);
+      }
+    }
+    if (fn) {
+      polByChamberAndFull.set(`${ch}::${fn}`, p.id);
+    }
+  }
+
+  const comRows = db
+    .prepare(`SELECT id, name, chamber FROM committees`)
+    .all() as Array<{ id: string; name: string; chamber: string }>;
+  const comByChamberAndName = new Map<string, string>();
+  for (const c of comRows) {
+    comByChamberAndName.set(`${(c.chamber || '').toLowerCase()}::${(c.name || '').trim().toLowerCase()}`, c.id);
+  }
+
+  return { polByChamberAndShort, polByShortAnyChamber, polByChamberAndFull, comByChamberAndName };
+}
+
+function resolvePoliticianId(
+  rawName: string,
+  preferredChamber: 'House' | 'Senate',
+  maps: NormalizedLookupMaps
+): string | null {
+  const clean = (rawName || '').replace(/\s+/g, ' ').trim();
+  if (!clean || /^(unassigned|et al\.?|committee|unknown)$/i.test(clean)) return null;
+  const lower = clean.toLowerCase();
+  const ch = preferredChamber.toLowerCase();
+
+  // 1. Exact (chamber, short_name)
+  const exact = maps.polByChamberAndShort.get(`${ch}::${lower}`);
+  if (exact) return exact;
+
+  // 2. Exact (chamber, full name without title)
+  const byFull = maps.polByChamberAndFull.get(`${ch}::${lower}`);
+  if (byFull) return byFull;
+
+  // 3. Fallback: strip comma-disambiguator (e.g. "Johnson, Jarvis" -> check exact short_name in other chamber)
+  const anyCh = maps.polByShortAnyChamber.get(lower);
+  if (anyCh) return anyCh;
+
+  return null;
+}
+
+interface BillRelSourceRow {
+  id: string;
+  chamber: string;
+  primary_author: string;
+  coauthors_json: string;
+  sponsors_json: string;
+  cosponsors_json: string;
+  committees_json: string;
+  subjects_json: string;
+  statute_codes: string;
+}
+
+function parseJsonStringArray(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonCommittees(
+  raw: string
+): Array<{ name: string; chamber?: string; status?: string; ayeVotes?: number; nayVotes?: number }> {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBillNormalizedRelations(
+  row: BillRelSourceRow,
+  maps: NormalizedLookupMaps,
+  stmts: ReturnType<typeof prepareNormalizedRelationStatements>
+): { sponsorships: number; committees: number; subjects: number; statutes: number } {
+  const billChamber: 'House' | 'Senate' = row.chamber === 'Senate' ? 'Senate' : 'House';
+  const oppChamber: 'House' | 'Senate' = billChamber === 'House' ? 'Senate' : 'House';
+
+  stmts.delSpon.run(row.id);
+  stmts.delCom.run(row.id);
+  stmts.delSubj.run(row.id);
+  stmts.delStat.run(row.id);
+
+  let sponsorships = 0;
+  let committees = 0;
+  let subjects = 0;
+  let statutes = 0;
+
+  const addSpon = (name: string, chamber: 'House' | 'Senate', role: string) => {
+    const polId = resolvePoliticianId(name, chamber, maps);
+    if (polId) {
+      const info = stmts.insSpon.run(row.id, polId, role);
+      if (info.changes > 0) sponsorships++;
+    }
+  };
+
+  addSpon(row.primary_author, billChamber, 'primary_author');
+  for (const ca of parseJsonStringArray(row.coauthors_json)) addSpon(ca, billChamber, 'coauthor');
+  for (const sp of parseJsonStringArray(row.sponsors_json)) addSpon(sp, oppChamber, 'sponsor');
+  for (const csp of parseJsonStringArray(row.cosponsors_json)) addSpon(csp, oppChamber, 'cosponsor');
+
+  for (const c of parseJsonCommittees(row.committees_json)) {
+    const cName = (c.name || '').trim();
+    if (!cName) continue;
+    const cChamber = c.chamber === 'Senate' ? 'Senate' : c.chamber === 'House' ? 'House' : billChamber;
+    const comId = maps.comByChamberAndName.get(`${cChamber.toLowerCase()}::${cName.toLowerCase()}`) ?? null;
+    const info = stmts.insCom.run(
+      row.id,
+      cName,
+      cChamber,
+      comId,
+      (c.status || 'Pending').trim(),
+      Number(c.ayeVotes ?? 0) || 0,
+      Number(c.nayVotes ?? 0) || 0
+    );
+    if (info.changes > 0) committees++;
+  }
+
+  for (const subj of parseJsonStringArray(row.subjects_json)) {
+    const clean = subj.trim();
+    if (!clean) continue;
+    const info = stmts.insSubj.run(row.id, clean);
+    if (info.changes > 0) subjects++;
+  }
+
+  for (const code of parseJsonStringArray(row.statute_codes)) {
+    const clean = code.trim();
+    if (!clean) continue;
+    const info = stmts.insStat.run(row.id, clean);
+    if (info.changes > 0) statutes++;
+  }
+
+  return { sponsorships, committees, subjects, statutes };
+}
+
+function prepareNormalizedRelationStatements() {
+  return {
+    delSpon: db.prepare(`DELETE FROM bill_sponsorships WHERE bill_id = ?`),
+    insSpon: db.prepare(
+      `INSERT OR IGNORE INTO bill_sponsorships (bill_id, politician_id, role) VALUES (?, ?, ?)`
+    ),
+    delCom: db.prepare(`DELETE FROM bill_committees WHERE bill_id = ?`),
+    insCom: db.prepare(
+      `INSERT OR REPLACE INTO bill_committees (bill_id, committee_name, chamber, committee_id, status, aye_votes, nay_votes)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ),
+    delSubj: db.prepare(`DELETE FROM bill_subjects WHERE bill_id = ?`),
+    insSubj: db.prepare(`INSERT OR IGNORE INTO bill_subjects (bill_id, subject) VALUES (?, ?)`),
+    delStat: db.prepare(`DELETE FROM bill_statute_refs WHERE bill_id = ?`),
+    insStat: db.prepare(`INSERT OR IGNORE INTO bill_statute_refs (bill_id, code) VALUES (?, ?)`),
+  };
+}
+
+export function syncBillNormalizedRelations(billId: string): void {
+  const row = db
+    .prepare(
+      `SELECT id, chamber, primary_author, coauthors_json, sponsors_json, cosponsors_json,
+              committees_json, subjects_json, statute_codes
+       FROM bills WHERE id = ?`
+    )
+    .get(billId) as BillRelSourceRow | undefined;
+  if (!row) return;
+  const maps = buildNormalizedLookupMaps();
+  const stmts = prepareNormalizedRelationStatements();
+  const tx = db.transaction(() => {
+    writeBillNormalizedRelations(row, maps, stmts);
+  });
+  tx();
+}
+
+export function backfillNormalizedBillRelations(): {
+  billsProcessed: number;
+  sponsorships: number;
+  committees: number;
+  subjects: number;
+  statutes: number;
+} {
+  // Ensure every author/sponsor appearing on bills exists in politicians before linking
+  backfillPoliticiansFromBills();
+
+  const maps = buildNormalizedLookupMaps();
+  const stmts = prepareNormalizedRelationStatements();
+  const rows = db
+    .prepare(
+      `SELECT id, chamber, primary_author, coauthors_json, sponsors_json, cosponsors_json,
+              committees_json, subjects_json, statute_codes
+       FROM bills`
+    )
+    .all() as BillRelSourceRow[];
+
+  let sponsorships = 0;
+  let committees = 0;
+  let subjects = 0;
+  let statutes = 0;
+
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      const counts = writeBillNormalizedRelations(row, maps, stmts);
+      sponsorships += counts.sponsorships;
+      committees += counts.committees;
+      subjects += counts.subjects;
+      statutes += counts.statutes;
+    }
+  });
+  tx();
+  bumpDbMutationVersion();
+
+  return {
+    billsProcessed: rows.length,
+    sponsorships,
+    committees,
+    subjects,
+    statutes,
+  };
+}
+
 
 
