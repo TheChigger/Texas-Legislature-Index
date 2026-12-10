@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { SavedSearchesBar } from './SavedSearchesBar.tsx';
 import {
   Search,
   RefreshCw,
@@ -495,6 +496,23 @@ export const AgencyRulesView: React.FC<AgencyRulesViewProps> = ({
             </label>
           </div>
         </div>
+
+        <SavedSearchesBar
+          scope="rules"
+          currentQuery={query}
+          currentFilters={{
+            action: actionType,
+            agency,
+            linked: linkedOnly ? 'true' : '',
+          }}
+          onApply={(q, f) => {
+            setQuery(q);
+            setActionType((f.action as typeof actionType) ?? '');
+            setAgency(f.agency ?? '');
+            setLinkedOnly(f.linked === 'true');
+          }}
+          className="pt-2 border-t border-[#DFD9CE]"
+        />
       </section>
 
       {/* Two-Column Split Ledger (Matched Height) */}

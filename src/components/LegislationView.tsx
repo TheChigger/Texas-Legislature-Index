@@ -22,6 +22,7 @@ import { BillTextPanel } from './legislation/BillTextPanel.tsx';
 import { RelatedBillsPanel } from './legislation/RelatedBillsPanel.tsx';
 import { TestimonyHistoryPanel } from './legislation/TestimonyHistoryPanel.tsx';
 import { csvDateStamp, downloadCsv } from '../utils/csv.ts';
+import { SavedSearchesBar } from './SavedSearchesBar.tsx';
 
 function formatFiscalDollars(amount: number | null | undefined): string {
   if (amount === null || amount === undefined || !Number.isFinite(amount)) return '—';
@@ -642,6 +643,27 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
               </button>
             ))}
           </div>
+
+          <SavedSearchesBar
+            scope="legislation"
+            currentQuery={query}
+            currentFilters={{
+              chamber,
+              stage,
+              outcome,
+              fiscal: fiscalFilter,
+              sort: sort === 'influence' ? '' : sort,
+            }}
+            onApply={(q, f) => {
+              setQuery(q);
+              setChamber(f.chamber ?? '');
+              setStage(f.stage ?? '');
+              setOutcome((f.outcome as '' | BillOutcome) ?? '');
+              setFiscalFilter((f.fiscal as '' | 'significant' | 'none' | 'parsed') ?? '');
+              setSort((f.sort as typeof sort) || 'influence');
+            }}
+            className="pt-2 border-t border-[#DFD9CE]"
+          />
         </div>
       </section>
 

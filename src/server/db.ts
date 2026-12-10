@@ -561,6 +561,17 @@ export function initSchema(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_tlo_sync_jobs_started ON tlo_sync_jobs(started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tlo_sync_jobs_type ON tlo_sync_jobs(job_type, started_at DESC);
+
+    -- Per-page user-saved search terms & filter presets
+    CREATE TABLE IF NOT EXISTS saved_searches (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      label TEXT NOT NULL,
+      query TEXT NOT NULL,
+      filters_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_saved_searches_scope ON saved_searches(scope, created_at DESC);
   `);
 
   // Mark any previously interrupted in-flight TLO jobs cleanly on startup

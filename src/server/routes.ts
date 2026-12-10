@@ -11,6 +11,7 @@ import { statutesRouter } from './routes/statutes.ts';
 import { researchRouter } from './routes/research.ts';
 import { rulesRouter } from './routes/rules.ts';
 import { platformsRouter } from './routes/platforms.ts';
+import { savedSearchesRouter } from './routes/savedSearches.ts';
 
 export const apiRouter = Router();
 
@@ -40,3 +41,4 @@ apiRouter.use(statutesRouter);
 apiRouter.use(researchRouter);
 apiRouter.use(rulesRouter);
 apiRouter.use(platformsRouter);
+apiRouter.use(savedSearchesRouter);

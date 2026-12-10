@@ -4,6 +4,7 @@ import type {
   PlatformPlank,
   PlatformsOverviewResponse,
 } from '../types.ts';
+import { SavedSearchesBar } from './SavedSearchesBar.tsx';
 
 interface PlatformsViewProps {
   activeSession: string;
@@ -237,6 +238,17 @@ export const PlatformsView: React.FC<PlatformsViewProps> = ({
               ))}
             </select>
           </div>
+
+          <SavedSearchesBar
+            scope="platforms"
+            currentQuery={plankQuery}
+            currentFilters={{ party: partyFilter, domain: domainFilter }}
+            onApply={(q, f) => {
+              setPlankQuery(q);
+              setPartyFilter((f.party as typeof partyFilter) ?? '');
+              setDomainFilter(f.domain ?? '');
+            }}
+          />
 
           <div className="text-[11px] font-mono text-[#57534E] tabular-nums">
             {loadingPlanks ? 'Searching FTS5 plank index...' : `${planks.length} matching planks`}

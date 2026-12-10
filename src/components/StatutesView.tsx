@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Search, Download, History, BookOpen, RefreshCw, ArrowUpRight, FileSpreadsheet } from 'lucide-react';
+import { SavedSearchesBar } from './SavedSearchesBar.tsx';
 import type {
   DiffLine,
   StatuteCodeInfo,
@@ -335,6 +336,18 @@ export const StatutesView: React.FC<StatutesViewProps> = ({
           <FileSpreadsheet className="w-3.5 h-3.5 text-[#14532D]" />
           Export CSV
         </button>
+
+        <SavedSearchesBar
+          scope="statutes"
+          currentQuery={query}
+          currentFilters={{ code: codeFilter, leg: sessionFilter }}
+          onApply={(q, f) => {
+            setQuery(q);
+            setCodeFilter(f.code ?? '');
+            setSessionFilter(f.leg ?? '');
+          }}
+          className="w-full pt-2 border-t border-[#DFD9CE]"
+        />
       </div>
 
       {/* Two-Column Split: Section Index + Section History Dossier */}

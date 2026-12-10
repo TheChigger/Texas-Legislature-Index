@@ -3,6 +3,7 @@ import { Search, Share2, FileSpreadsheet, RefreshCw } from 'lucide-react';
 import type { PoliticianDetail, PoliticianSummary } from '../types.ts';
 import { OutcomeIndicator } from './OutcomeIndicator.tsx';
 import { csvDateStamp, downloadCsv } from '../utils/csv.ts';
+import { SavedSearchesBar } from './SavedSearchesBar.tsx';
 
 interface PoliticiansViewProps {
   selectedPoliticianId: string;
@@ -239,6 +240,18 @@ export const PoliticiansView: React.FC<PoliticiansViewProps> = ({
             Export CSV
           </button>
         </div>
+
+        <SavedSearchesBar
+          scope="politicians"
+          currentQuery={query}
+          currentFilters={{ chamber, party }}
+          onApply={(q, f) => {
+            setQuery(q);
+            setChamber(f.chamber ?? '');
+            setParty(f.party ?? '');
+          }}
+          className="w-full pt-2 border-t border-[#DFD9CE]"
+        />
       </div>
 
       {syncNotice && (

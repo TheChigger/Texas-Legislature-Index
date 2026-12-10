@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ZoomIn, ZoomOut, RotateCcw, ArrowUpRight, Search, X, Crosshair } from 'lucide-react';
 import type { NetworkEdge, NetworkGraph, NetworkLayer, NetworkNode } from '../types.ts';
+import { SavedSearchesBar } from './SavedSearchesBar.tsx';
 
 interface NetworkMapViewProps {
   activeSession: string;
@@ -578,6 +579,21 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             </span>
           )}
         </div>
+
+        <SavedSearchesBar
+          scope="network"
+          currentQuery={submittedQuery || searchInput}
+          currentFilters={{ limit: billLimit === 18 ? '' : String(billLimit) }}
+          onApply={(q, f) => {
+            setLocalFocusId('');
+            setSearchInput(q);
+            setSubmittedQuery(q);
+            setSelectedNodeId('');
+            setHopDepth('all');
+            if (f.limit) setBillLimit(Number(f.limit) || 18);
+          }}
+          className="pt-2 border-t border-[#DFD9CE]"
+        />
       </div>
 
       {/* Layer & Hop Controls Bar */}

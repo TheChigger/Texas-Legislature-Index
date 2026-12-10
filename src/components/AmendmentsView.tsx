@@ -3,6 +3,7 @@ import { Search, FileSpreadsheet } from 'lucide-react';
 import type { BillAmendment } from '../types.ts';
 import { RedlineDiffPane } from './RedlineDiffPane.tsx';
 import { csvDateStamp, downloadCsv, stripHtmlTags } from '../utils/csv.ts';
+import { SavedSearchesBar } from './SavedSearchesBar.tsx';
 
 interface AmendmentsViewProps {
   activeSession: string;
@@ -151,6 +152,17 @@ export const AmendmentsView: React.FC<AmendmentsViewProps> = ({
           <FileSpreadsheet className="w-3.5 h-3.5 text-[#14532D]" />
           Export CSV
         </button>
+
+        <SavedSearchesBar
+          scope="amendments"
+          currentQuery={query}
+          currentFilters={{ disposition }}
+          onApply={(q, f) => {
+            setQuery(q);
+            setDisposition(f.disposition ?? '');
+          }}
+          className="w-full pt-2 border-t border-[#DFD9CE]"
+        />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
