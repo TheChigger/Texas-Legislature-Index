@@ -1192,6 +1192,7 @@ export const LegislationView: React.FC<LegislationViewProps> = ({
                     resolvingHearings={resolvingHearings}
                     refreshingVideos={refreshingVideos}
                     onRefreshSessionVideos={handleRefreshSessionVideos}
+                    onRefreshDetail={() => loadBillDetail(detail.id)}
                   />
                 )}
               </div>

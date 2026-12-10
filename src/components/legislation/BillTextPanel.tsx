@@ -471,6 +471,7 @@ export const BillTextPanel: React.FC<BillTextPanelProps> = ({
             resolvingHearings={resolvingHearings}
             refreshingVideos={refreshingVideos}
             onRefreshSessionVideos={onRefreshSessionVideos}
+            onRefreshDetail={onRefreshDetail}
           />
         </div>
       )}

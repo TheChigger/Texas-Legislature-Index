@@ -216,6 +216,31 @@ export interface BillRelatedRule {
 
 export type CaptionsSource = 'house_vtt' | 'generated_stt' | null;
 
+export type HearingTranscriptionStatus =
+  | 'queued'
+  | 'resolving'
+  | 'downloading'
+  | 'transcribing'
+  | 'indexing'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface HearingTranscriptionJob {
+  videoId: string;
+  chamber: Chamber;
+  committeeName: string;
+  hearingDate: string;
+  status: HearingTranscriptionStatus;
+  phase: string;
+  totalChunks: number;
+  completedChunks: number;
+  mentionsFound: number;
+  startedAt: string;
+  finishedAt: string | null;
+  error: string | null;
+}
+
 export interface CommitteeVideoRecording {
   id: string;
   chamber: Chamber;
@@ -264,6 +289,8 @@ export interface BillDetail extends BillSummary {
   hearingVideos?: BillHearingMatch[];
   needsVideoSync?: boolean;
   pendingCaptionScanIds?: string[];
+  sttConfigured?: boolean;
+  transcriptionJobs?: HearingTranscriptionJob[];
   platformAlignment?: BillPlatformAlignment | null;
   aiBrief?: string;
   aiBriefModel?: string;

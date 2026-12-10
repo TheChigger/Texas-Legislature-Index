@@ -619,6 +619,17 @@ export function initSchema(): void {
       video_count INTEGER NOT NULL DEFAULT 0,
       synced_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS committee_video_transcripts (
+      video_id TEXT PRIMARY KEY REFERENCES committee_videos(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      model TEXT NOT NULL DEFAULT '',
+      language TEXT NOT NULL DEFAULT 'en',
+      cue_count INTEGER NOT NULL DEFAULT 0,
+      full_text TEXT NOT NULL DEFAULT '',
+      cues_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
   `);
 
   // Mark any previously interrupted in-flight TLO jobs cleanly on startup

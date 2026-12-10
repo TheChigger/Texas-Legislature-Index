@@ -8,6 +8,7 @@ interface TestimonyHistoryPanelProps {
   resolvingHearings?: boolean;
   refreshingVideos?: boolean;
   onRefreshSessionVideos?: () => void;
+  onRefreshDetail?: () => void;
 }
 
 export const TestimonyHistoryPanel: React.FC<TestimonyHistoryPanelProps> = ({
@@ -15,6 +16,7 @@ export const TestimonyHistoryPanel: React.FC<TestimonyHistoryPanelProps> = ({
   resolvingHearings = false,
   refreshingVideos = false,
   onRefreshSessionVideos,
+  onRefreshDetail,
 }) => {
   const [witnessPosFilter, setWitnessPosFilter] = useState<'ALL' | 'For' | 'Against' | 'On'>('ALL');
   const hearingMatchByActionId = new Map<string, BillHearingMatch>(
@@ -57,6 +59,7 @@ export const TestimonyHistoryPanel: React.FC<TestimonyHistoryPanelProps> = ({
         resolvingHearings={resolvingHearings}
         refreshingVideos={refreshingVideos}
         onRefreshSessionVideos={onRefreshSessionVideos}
+        onRefreshDetail={onRefreshDetail}
       />
 
       {/* TLO Committee Witness Registrations */}

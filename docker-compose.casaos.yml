@@ -18,6 +18,10 @@ services:
       LOCAL_LLM_TIMEOUT_MS: "300000"
       LOCAL_LLM_NUM_CTX: "16384"
       LOCAL_LLM_API_KEY: ""
+      # Optional OpenAI-compatible Speech-to-Text (Speaches / faster-whisper-server / Groq Whisper)
+      LOCAL_STT_URL: ""
+      LOCAL_STT_MODEL: "whisper-1"
+      LOCAL_STT_API_KEY: ""
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

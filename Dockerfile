@@ -2,8 +2,8 @@ FROM node:22-bookworm-slim
 
 WORKDIR /app
 
-# Build tools for native better-sqlite3 if prebuilds aren't available on host arch
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
+# Build tools for native better-sqlite3 + ffmpeg for Phase 2 on-demand committee hearing audio extraction
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ ffmpeg && rm -rf /var/lib/apt/lists/*
 
 COPY package.json bun.lock* package-lock.json* ./
 RUN npm install --no-audit --no-fund --legacy-peer-deps

@@ -15,6 +15,7 @@ import {
 import { computeLineDiff } from '../diff.ts';
 import { fetchAndStoreBillRedlineHtml } from '../tloFtp.ts';
 import { resolveAndScanBillHearings, resolveBillHearingVideos } from '../committeeVideos.ts';
+import { getHearingTranscriptionJob, isSttConfigured } from '../hearingTranscriber.ts';
 import { getLocalLlmConfig, stripReasoningTags } from '../researchAgent.ts';
 import { backfillAllBillFiscalImpacts, formatFiscalDollars } from '../fiscalParser.ts';
 import type {
@@ -399,6 +400,11 @@ billsRouter.get('/bills/:id', (req, res) => {
     .all(row.id) as BillRelatedRule[];
 
   const { hearingVideos, needsVideoSync, pendingCaptionScanIds } = resolveBillHearingVideos(row.id);
+  const sttConfigured = isSttConfigured();
+  const activeTranscriptionJobs = hearingVideos
+    .flatMap((h) => h.recordings)
+    .map((r) => getHearingTranscriptionJob(r.id))
+    .filter((j): j is NonNullable<typeof j> => Boolean(j));
 
   res.json({
     ...bill,
@@ -420,6 +426,8 @@ billsRouter.get('/bills/:id', (req, res) => {
     hearingVideos,
     needsVideoSync,
     pendingCaptionScanIds,
+    sttConfigured,
+    transcriptionJobs: activeTranscriptionJobs,
     aiBrief: savedBrief?.brief || '',
     aiBriefModel: savedBrief?.model || '',
     aiBriefUpdatedAt: savedBrief?.updatedAt || '',

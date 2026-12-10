@@ -15,6 +15,14 @@ import {
   type TloBillType,
 } from '../tloFtp.ts';
 import { syncCommitteeVideosForSession } from '../committeeVideos.ts';
+import {
+  cancelHearingTranscription,
+  enqueueHearingTranscription,
+  getHearingTranscriptionJob,
+  getLocalSttConfig,
+  isSttConfigured,
+  listActiveHearingTranscriptionJobs,
+} from '../hearingTranscriber.ts';
 
 export const tloRouter = Router();
 
@@ -122,6 +130,46 @@ tloRouter.post('/tlo/sync-videos', async (req, res) => {
       error: err instanceof Error ? err.message : 'Committee hearing video sync failed',
     });
   }
+});
+
+// Phase 2: On-demand Whisper / OpenAI-compatible STT transcription for uncaptioned hearings
+tloRouter.get('/committee-videos/stt-status', (_req, res) => {
+  const cfg = getLocalSttConfig();
+  res.json({
+    configured: isSttConfigured(),
+    model: cfg.model,
+    activeJobs: listActiveHearingTranscriptionJobs(),
+  });
+});
+
+tloRouter.post('/committee-videos/:videoId/transcribe', (req, res) => {
+  if (!isSttConfigured()) {
+    return res.status(400).json({
+      error:
+        'LOCAL_STT_URL is not configured. Set LOCAL_STT_URL (e.g., http://192.168.4.20:8000/v1/ or https://api.groq.com/openai/v1/) to enable on-demand hearing transcription.',
+    });
+  }
+  try {
+    const job = enqueueHearingTranscription(req.params.videoId);
+    res.status(202).json({ job });
+  } catch (err) {
+    res.status(404).json({
+      error: err instanceof Error ? err.message : 'Committee video not found',
+    });
+  }
+});
+
+tloRouter.get('/committee-videos/:videoId/transcribe-status', (req, res) => {
+  const job = getHearingTranscriptionJob(req.params.videoId);
+  res.json({ job });
+});
+
+tloRouter.post('/committee-videos/:videoId/transcribe-cancel', (req, res) => {
+  const job = cancelHearingTranscription(req.params.videoId);
+  if (!job) {
+    return res.status(404).json({ error: 'No transcription job found for this recording' });
+  }
+  res.json({ job });
 });
 
 tloRouter.get('/tlo/sync-status', (_req, res) => {
