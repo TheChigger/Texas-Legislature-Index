@@ -329,7 +329,7 @@ networkRouter.get('/network', (req, res) => {
       id: b.id,
       kind: 'bill',
       label: `${b.session} ${b.bill_number}`,
-      subtitle: `${b.stage} · ${b.title.slice(0, 72)}`,
+      subtitle: `${b.stage} · ${b.title.slice(0, 220)}`,
       chamber: b.chamber,
       session: b.session,
       weight: Math.max(10, Math.round(b.influence_score / 4)),

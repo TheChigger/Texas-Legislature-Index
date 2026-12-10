@@ -779,24 +779,37 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   Connected Edges ({selectedConnections.length})
                 </div>
                 <div className="divide-y divide-[#F4F0E8] max-h-96 overflow-y-auto">
-                  {selectedConnections.map(({ edge, other }) => (
-                    <button
-                      key={edge.id}
-                      type="button"
-                      onClick={() => other && setSelectedNodeId(other.id)}
-                      className="w-full py-2 text-left hover:bg-[#FBF9F5] cursor-pointer block"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-medium text-[#181715] truncate">
-                          {other?.label ?? edge.target}
-                        </span>
-                        <span className="font-mono text-[#9A3412] shrink-0">{edge.label}</span>
-                      </div>
-                      {edge.meta && (
-                        <div className="text-[11px] text-[#78716C] truncate">{edge.meta}</div>
-                      )}
-                    </button>
-                  ))}
+                  {selectedConnections.map(({ edge, other }) => {
+                    const billCaption =
+                      other?.kind === 'bill' && other.subtitle
+                        ? other.subtitle.replace(/^[^·]+·\s*/, '')
+                        : '';
+                    return (
+                      <button
+                        key={edge.id}
+                        type="button"
+                        onClick={() => other && setSelectedNodeId(other.id)}
+                        className="w-full py-2 text-left hover:bg-[#FBF9F5] cursor-pointer block"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-[#181715] truncate">
+                            {other?.label ?? edge.target}
+                          </span>
+                          <span className="font-mono text-[#9A3412] shrink-0">{edge.label}</span>
+                        </div>
+                        {billCaption && (
+                          <div className="text-[11px] text-[#57534E] leading-snug line-clamp-2 mt-0.5">
+                            {billCaption}
+                          </div>
+                        )}
+                        {edge.meta && (
+                          <div className="text-[10px] font-mono text-[#78716C] truncate mt-0.5">
+                            {edge.meta}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
