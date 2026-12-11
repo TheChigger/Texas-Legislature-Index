@@ -15,6 +15,10 @@ services:
       LOCAL_LLM_TIMEOUT_MS: ${LOCAL_LLM_TIMEOUT_MS:-300000}
       LOCAL_LLM_NUM_CTX: ${LOCAL_LLM_NUM_CTX:-16384}
       LOCAL_LLM_API_KEY: ${LOCAL_LLM_API_KEY:-}
+      LOCAL_STT_URL: ${LOCAL_STT_URL:-http://192.168.4.20:8000/v1/}
+      LOCAL_STT_MODEL: ${LOCAL_STT_MODEL:-Systran/faster-whisper-small.en}
+      LOCAL_STT_API_KEY: ${LOCAL_STT_API_KEY:-}
+      LOCAL_STT_TIMEOUT_MS: ${LOCAL_STT_TIMEOUT_MS:-600000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
