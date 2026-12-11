@@ -14,7 +14,11 @@ import {
   syncFromTloFtp,
   type TloBillType,
 } from '../tloFtp.ts';
-import { syncCommitteeVideosForSession } from '../committeeVideos.ts';
+import {
+  getCommitteeVideoCoverage,
+  syncCommitteeVideosAllSessions,
+  syncCommitteeVideosForSession,
+} from '../committeeVideos.ts';
 import {
   cancelHearingTranscription,
   enqueueHearingTranscription,
@@ -130,6 +134,25 @@ tloRouter.post('/tlo/sync-videos', async (req, res) => {
       error: err instanceof Error ? err.message : 'Committee hearing video sync failed',
     });
   }
+});
+
+tloRouter.post('/tlo/sync-videos-all', async (req, res) => {
+  const { force = false, sessions } = req.body ?? {};
+  try {
+    const result = await syncCommitteeVideosAllSessions({
+      force: Boolean(force),
+      sessions: Array.isArray(sessions) ? sessions.map(String) : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Multi-session committee video sync failed',
+    });
+  }
+});
+
+tloRouter.get('/committee-videos/coverage', (_req, res) => {
+  res.json(getCommitteeVideoCoverage());
 });
 
 // Phase 2: On-demand Whisper / OpenAI-compatible STT transcription for uncaptioned hearings

@@ -630,6 +630,17 @@ export function initSchema(): void {
       cues_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
     );
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS hearing_transcripts_fts USING fts5(
+      video_id UNINDEXED,
+      chamber,
+      committee_name,
+      hearing_date,
+      session,
+      bill_numbers,
+      full_text,
+      tokenize = 'porter unicode61'
+    );
   `);
 
   // Mark any previously interrupted in-flight TLO jobs cleanly on startup
@@ -729,6 +740,7 @@ export function initSchema(): void {
   `);
 
   cleanExistingIndexedHtml();
+  backfillHearingTranscriptsFts();
 }
 
 const SYMMETRIC_BILL_LINK_TYPES = new Set(['Companion', 'Related Policy', 'Statutory Conflict']);
@@ -756,6 +768,62 @@ export function bumpDbMutationVersion(): void {
 
 export function getDbMutationVersion(): number {
   return dbMutationVersion;
+}
+
+export function syncHearingTranscriptFts(videoId: string): void {
+  const row = db
+    .prepare(
+      `SELECT t.video_id, v.chamber, v.committee_name, v.hearing_date, v.session, t.full_text,
+              (SELECT GROUP_CONCAT(m.bill_number, ' · ') FROM committee_video_mentions m WHERE m.video_id = t.video_id) AS bill_numbers
+       FROM committee_video_transcripts t
+       JOIN committee_videos v ON v.id = t.video_id
+       WHERE t.video_id = ?`
+    )
+    .get(videoId) as
+    | {
+        video_id: string;
+        chamber: string;
+        committee_name: string;
+        hearing_date: string;
+        session: string;
+        full_text: string;
+        bill_numbers: string | null;
+      }
+    | undefined;
+  if (!row) return;
+  db.prepare(`DELETE FROM hearing_transcripts_fts WHERE video_id = ?`).run(videoId);
+  db.prepare(
+    `INSERT INTO hearing_transcripts_fts (video_id, chamber, committee_name, hearing_date, session, bill_numbers, full_text)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    row.video_id,
+    row.chamber,
+    row.committee_name,
+    row.hearing_date,
+    row.session,
+    row.bill_numbers || '',
+    row.full_text || ''
+  );
+}
+
+export function backfillHearingTranscriptsFts(): number {
+  const missing = db
+    .prepare(
+      `SELECT t.video_id
+       FROM committee_video_transcripts t
+       LEFT JOIN hearing_transcripts_fts f ON f.video_id = t.video_id
+       WHERE f.video_id IS NULL`
+    )
+    .all() as Array<{ video_id: string }>;
+  if (missing.length === 0) return 0;
+
+  const tx = db.transaction(() => {
+    for (const r of missing) {
+      syncHearingTranscriptFts(r.video_id);
+    }
+  });
+  tx();
+  return missing.length;
 }
 
 export function syncRuleFts(ruleId: string): void {

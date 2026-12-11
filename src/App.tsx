@@ -10,6 +10,7 @@ import { StatutesView } from './components/StatutesView.tsx';
 import { AgencyRulesView } from './components/AgencyRulesView.tsx';
 import { PlatformsView } from './components/PlatformsView.tsx';
 import { ResearchDeskView } from './components/ResearchDeskView.tsx';
+import { HearingsView } from './components/HearingsView.tsx';
 import { TloSyncModal } from './components/TloSyncModal.tsx';
 import { NewBillModal } from './components/NewBillModal.tsx';
 import { NewAlertModal } from './components/NewAlertModal.tsx';
@@ -18,6 +19,7 @@ import type { OverviewResponse, PoliticianSummary } from './types.ts';
 
 const VALID_VIEWS = new Set<ActiveView>([
   'legislation',
+  'hearings',
   'research',
   'politicians',
   'receptivity',
@@ -485,6 +487,16 @@ export default function App() {
               onOpenRule={handleOpenRule}
               refreshSignal={refreshSignal}
               onDataMutated={triggerRefresh}
+            />
+          </div>
+        )}
+
+        {visitedViews.has('hearings') && (
+          <div className={activeView === 'hearings' ? '' : 'hidden'}>
+            <HearingsView
+              activeSession={activeSession}
+              onOpenBill={handleOpenBill}
+              refreshSignal={refreshSignal}
             />
           </div>
         )}

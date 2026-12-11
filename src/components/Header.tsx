@@ -2,6 +2,7 @@ import React from 'react';
 
 export type ActiveView =
   | 'legislation'
+  | 'hearings'
   | 'research'
   | 'politicians'
   | 'receptivity'
@@ -27,6 +28,7 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const navItems: Array<{ id: ActiveView; label: string }> = [
     { id: 'legislation', label: 'Legislation' },
+    { id: 'hearings', label: 'Hearings' },
     { id: 'research', label: 'Research Desk' },
     { id: 'politicians', label: 'Politicians' },
     { id: 'receptivity', label: 'Receptivity' },

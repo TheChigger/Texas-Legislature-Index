@@ -252,6 +252,31 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
     }
   };
 
+  const handleSyncAllVideos = async () => {
+    setSyncingVideosOnly(true);
+    setError('');
+    setVideoSyncSummary('');
+    try {
+      const res = await fetch('/api/tlo/sync-videos-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Multi-session video sync failed');
+      }
+      setVideoSyncSummary(
+        `Backfilled ${Number(data.totalSynced ?? 0).toLocaleString()} committee recordings across ${Number(data.sessionsProcessed ?? 0)} session(s).`
+      );
+      onSyncComplete();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Multi-session video sync failed');
+    } finally {
+      setSyncingVideosOnly(false);
+    }
+  };
+
   const handleCancel = async () => {
     if (!activeJob) return;
     setCancelling(true);
@@ -944,15 +969,26 @@ export const TloSyncModal: React.FC<TloSyncModalProps> = ({
             </span>
             <div className="flex flex-wrap items-center gap-2">
               {!isJobRunning && (
-                <button
-                  type="button"
-                  disabled={syncingVideosOnly || loadingSessions}
-                  onClick={handleSyncVideosOnly}
-                  className="px-3 py-2 text-xs font-medium text-[#1E3A5F] bg-[#FFFFFF] border border-[#C5BDB0] rounded hover:border-[#1E3A5F] disabled:opacity-60 inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Video className="w-3.5 h-3.5" />
-                  {syncingVideosOnly ? 'Syncing Videos…' : 'Sync Hearing Videos'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={syncingVideosOnly || loadingSessions}
+                    onClick={handleSyncVideosOnly}
+                    className="px-3 py-2 text-xs font-medium text-[#1E3A5F] bg-[#FFFFFF] border border-[#C5BDB0] rounded hover:border-[#1E3A5F] disabled:opacity-60 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    {syncingVideosOnly ? 'Syncing Videos…' : 'Sync Session Videos'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingVideosOnly || loadingSessions}
+                    onClick={handleSyncAllVideos}
+                    className="px-3 py-2 text-xs font-medium text-[#14532D] bg-[#FFFFFF] border border-[#C5BDB0] rounded hover:border-[#14532D] disabled:opacity-60 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    Sync All Sessions
+                  </button>
+                </>
               )}
               <button
                 type="button"

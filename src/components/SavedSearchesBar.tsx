@@ -8,7 +8,8 @@ export type SavedSearchScope =
   | 'amendments'
   | 'statutes'
   | 'rules'
-  | 'platforms';
+  | 'platforms'
+  | 'hearings';
 
 export interface SavedSearchItem {
   id: string;

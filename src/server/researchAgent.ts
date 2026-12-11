@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import Database from 'better-sqlite3';
-import { db, DB_PATH, isProceduralCommittee } from './db.ts';
+import { buildSafeFtsQuery, db, DB_PATH, isProceduralCommittee } from './db.ts';
 import { formatFiscalDollars } from './fiscalParser.ts';
 import { listPartyPlatforms } from './partyPlatforms.ts';
 import type {
@@ -2525,9 +2525,27 @@ const OPENAI_TOOLS = [
   {
     type: 'function',
     function: {
+      name: 'search_hearing_transcripts',
+      description:
+        'Full-text search across transcribed Texas House and Senate committee hearing recordings (spoken testimony, bill discussions, and timestamps). Use when the user asks what was said in committee hearings, testimony on a topic, or when a bill was discussed.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Keyword or phrase spoken in committee hearings (e.g., "voucher", "property tax", "grid reliability").' },
+          billNumber: { type: 'string', description: 'Optional bill number mentioned in the hearing (e.g., "HB 2", "SB 14").' },
+          chamber: { type: 'string', enum: ['House', 'Senate'], description: 'Optional chamber filter.' },
+          committee: { type: 'string', description: 'Optional committee name substring (e.g., "Public Education", "State Affairs").' },
+          limit: { type: 'number', description: 'Max hearing transcripts to return (default 8).' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'run_readonly_sql',
       description:
-        'Run a read-only SQLite SELECT query directly against the local Texas Capitol database for exact counts, distinct counts, aggregations, groupings, min/max ranges, or custom full-text FTS5 joins. Key tables: bills(id, session, bill_number, chamber, title, stage, status, primary_author, coauthors_json, committees_json, subjects_json, statute_codes, filed_date, last_action, last_action_date, influence_score, bipartisan_index, amendment_count, action_count, fiscal_status, biennial_gr_impact, five_year_gr_impact, full_text), bills_fts(bill_id, session, bill_number, title, summary, subjects, statute_codes, primary_author, full_text), amendments(id, bill_id, version_code, version_label, sponsor, filed_date, disposition), bill_actions(id, bill_id, action_date, action_number, description), bill_documents(id, bill_id, doc_type, version_label, title, summary), bill_links(id, source_bill_id, target_bill_id, link_type), witness_registrations(id, bill_id, chamber, committee_name, witness_name, affiliation, is_citizen_self, position, testified), politicians(id, name, short_name, chamber, district, party, leadership_role, bills_authored, bills_passed), statute_sections(id, code, code_name, chapter, section_number, section_title), agency_rules(id, issue_date, action_type, agency_name, tac_citation, title), party_platforms(id, party, year, title, plank_count), platform_planks(id, platform_id, party, year, chapter, plank_number, heading, body, texas_domain). Always add LIMIT <= 60 when returning rows.',
+        'Run a read-only SQLite SELECT query directly against the local Texas Capitol database for exact counts, distinct counts, aggregations, groupings, min/max ranges, or custom full-text FTS5 joins. Key tables: bills(id, session, bill_number, chamber, title, stage, status, primary_author, coauthors_json, committees_json, subjects_json, statute_codes, filed_date, last_action, last_action_date, influence_score, bipartisan_index, amendment_count, action_count, fiscal_status, biennial_gr_impact, five_year_gr_impact, full_text), bills_fts(bill_id, session, bill_number, title, summary, subjects, statute_codes, primary_author, full_text), amendments(id, bill_id, version_code, version_label, sponsor, filed_date, disposition), bill_actions(id, bill_id, action_date, action_number, description), bill_documents(id, bill_id, doc_type, version_label, title, summary), bill_links(id, source_bill_id, target_bill_id, link_type), witness_registrations(id, bill_id, chamber, committee_name, witness_name, affiliation, is_citizen_self, position, testified), politicians(id, name, short_name, chamber, district, party, leadership_role, bills_authored, bills_passed), statute_sections(id, code, code_name, chapter, section_number, section_title), agency_rules(id, issue_date, action_type, agency_name, tac_citation, title), party_platforms(id, party, year, title, plank_count), platform_planks(id, platform_id, party, year, chapter, plank_number, heading, body, texas_domain), committee_videos(id, session, legislature_num, chamber, committee_name, hearing_date, duration, captions_source, video_url), committee_video_mentions(video_id, bill_number, first_timestamp_sec, mention_count), committee_video_transcripts(video_id, source, model, cue_count, full_text), hearing_transcripts_fts(video_id, chamber, committee_name, hearing_date, session, bill_numbers, full_text). Always add LIMIT <= 60 when returning rows.',
       parameters: {
         type: 'object',
         properties: {
@@ -2545,6 +2563,116 @@ const OPENAI_TOOLS = [
     },
   },
 ];
+
+function toolSearchHearingTranscripts(
+  args: { query?: string; billNumber?: string; chamber?: string; committee?: string; limit?: number },
+  _ctx: AgentExecutionContext
+): { payload: Record<string, unknown>; summary: string; resultCount: number } {
+  const query = String(args.query ?? '').trim();
+  const billNumber = String(args.billNumber ?? '').trim().toUpperCase().replace(/\s+/g, ' ');
+  const chamber = String(args.chamber ?? '').trim();
+  const committee = String(args.committee ?? '').trim();
+  const limit = Math.min(Math.max(Number(args.limit) || 8, 1), 20);
+
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (chamber === 'House' || chamber === 'Senate') {
+    where.push('v.chamber = ?');
+    params.push(chamber);
+  }
+  if (committee) {
+    where.push('LOWER(v.committee_name) LIKE ?');
+    params.push(`%${committee.toLowerCase()}%`);
+  }
+  if (billNumber) {
+    const m = billNumber.match(/\b(HB|SB|HJR|SJR|HCR|SCR)\s*0*(\d+)\b/i);
+    const canon = m ? `${m[1].toUpperCase()} ${parseInt(m[2], 10)}` : billNumber;
+    where.push(
+      `EXISTS (SELECT 1 FROM committee_video_mentions m WHERE m.video_id = v.id AND m.bill_number = ?)`
+    );
+    params.push(canon);
+  }
+
+  let rows: Array<{
+    video_id: string;
+    chamber: string;
+    committee_name: string;
+    hearing_date: string;
+    session: string;
+    duration: string;
+    video_url: string;
+    captions_source: string | null;
+    snippet: string;
+  }> = [];
+
+  if (query) {
+    const fts = buildSafeFtsQuery(query);
+    if (fts) {
+      try {
+        rows = db
+          .prepare(
+            `SELECT t.video_id, v.chamber, v.committee_name, v.hearing_date, v.session,
+                    v.duration, v.video_url, v.captions_source,
+                    snippet(hearing_transcripts_fts, -1, '', '', ' ... ', 28) AS snippet
+             FROM hearing_transcripts_fts f
+             JOIN committee_video_transcripts t ON t.video_id = f.video_id
+             JOIN committee_videos v ON v.id = t.video_id
+             WHERE hearing_transcripts_fts MATCH ?
+             ${where.length ? 'AND ' + where.join(' AND ') : ''}
+             ORDER BY bm25(hearing_transcripts_fts) ASC, v.hearing_date DESC
+             LIMIT ?`
+          )
+          .all(fts, ...params, limit) as typeof rows;
+      } catch {
+        // Fallback below
+      }
+    }
+  } else {
+    rows = db
+      .prepare(
+        `SELECT t.video_id, v.chamber, v.committee_name, v.hearing_date, v.session,
+                v.duration, v.video_url, v.captions_source,
+                substr(t.full_text, 1, 260) AS snippet
+         FROM committee_video_transcripts t
+         JOIN committee_videos v ON v.id = t.video_id
+         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+         ORDER BY v.hearing_date DESC
+         LIMIT ?`
+      )
+      .all(...params, limit) as typeof rows;
+  }
+
+  const mentionsStmt = db.prepare(
+    `SELECT bill_number AS billNumber, first_timestamp_sec AS firstTimestampSec, mention_count AS mentionCount
+     FROM committee_video_mentions
+     WHERE video_id = ?
+     ORDER BY first_timestamp_sec ASC
+     LIMIT 12`
+  );
+
+  const hearings = rows.map((r) => ({
+    videoId: r.video_id,
+    chamber: r.chamber,
+    committeeName: r.committee_name,
+    hearingDate: r.hearing_date,
+    session: r.session,
+    duration: r.duration,
+    videoUrl: r.video_url,
+    captionsSource: r.captions_source,
+    excerpt: r.snippet,
+    mentionedBills: mentionsStmt.all(r.video_id),
+  }));
+
+  return {
+    payload: {
+      totalMatched: hearings.length,
+      hearings,
+    },
+    summary: `Found ${hearings.length} committee hearing transcript(s) matching ${query || billNumber || committee || 'filters'}.`,
+    resultCount: hearings.length,
+  };
+}
 
 function executeTool(
   name: string,
@@ -2582,6 +2710,12 @@ function executeTool(
       break;
     case 'search_party_platforms':
       res = toolSearchPartyPlatforms(args as Parameters<typeof toolSearchPartyPlatforms>[0], ctx);
+      break;
+    case 'search_hearing_transcripts':
+      res = toolSearchHearingTranscripts(
+        args as Parameters<typeof toolSearchHearingTranscripts>[0],
+        ctx
+      );
       break;
     case 'run_readonly_sql':
       res = toolRunReadonlySql(args as { sql?: string; purpose?: string }, ctx);

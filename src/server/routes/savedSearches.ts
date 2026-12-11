@@ -12,6 +12,7 @@ const ALLOWED_SCOPES = new Set([
   'statutes',
   'rules',
   'platforms',
+  'hearings',
 ]);
 
 interface SavedSearchRow {

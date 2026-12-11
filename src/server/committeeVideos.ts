@@ -1,4 +1,4 @@
-import { db, normalizeIsoDate } from './db.ts';
+import { db, normalizeIsoDate, syncHearingTranscriptFts } from './db.ts';
 import { decodeHtmlEntities } from './textClean.ts';
 import type {
   BillHearingMatch,
@@ -571,6 +571,22 @@ async function fetchSenateVideosForLegislature(legNum: number): Promise<number> 
       }
       const html = await res.text();
       const now = new Date().toISOString();
+
+      // Guard against senate.texas.gov falling back to the prior session when a requested
+      // legislature (e.g. 90th before convening) doesn't have an archive page yet.
+      const titleLegMatch = html.match(/Senate\s+Audio\/Video\s+Archive[\s\S]{0,60}?(\d{2,3})(?:st|nd|rd|th)\s+Session/i);
+      if (titleLegMatch) {
+        const pageLeg = parseInt(titleLegMatch[1], 10);
+        if (Number.isFinite(pageLeg) && pageLeg !== legNum) {
+          if (db.open) {
+            db.prepare(
+              `INSERT OR REPLACE INTO video_sync_state (sync_key, legislature_num, session, chamber, video_count, synced_at)
+               VALUES (?, ?, '', 'Senate', 0, ?)`
+            ).run(syncKey, legNum, now);
+          }
+          return 0;
+        }
+      }
 
       const rowRegex =
         /<tr[^>]*>\s*<td[^>]*>(\d{1,2}\/\d{1,2}\/\d{4})<\/td>\s*<td[^>]*class="av-prog"[^>]*>([\s\S]*?)<\/td>[\s\S]*?(?:<!--<td class="dur">([\d:]*)<\/td>-->)?[\s\S]*?href="(videoplayer\.php\?vid=(\d+)[^"]*)"/gi;
@@ -1299,6 +1315,7 @@ export async function scanHouseVideoCaptions(
       }
 
       const mentions = extractBillMentionsFromCues(cues);
+      const fullText = cues.map((c) => c.text).join(' ').trim();
       const now = new Date().toISOString();
 
       const tx = db.transaction(() => {
@@ -1311,6 +1328,13 @@ export async function scanHouseVideoCaptions(
         for (const m of mentions) {
           insertMention.run(videoId, m.billNumber, m.firstTimestampSec, m.mentionCount);
         }
+        if (fullText.length > 0) {
+          db.prepare(
+            `INSERT OR REPLACE INTO committee_video_transcripts
+             (video_id, source, model, language, cue_count, full_text, cues_json, created_at)
+             VALUES (?, 'house_vtt', 'house-webvtt', 'en', ?, ?, ?, ?)`
+          ).run(videoId, cues.length, fullText, JSON.stringify(cues), now);
+        }
         db.prepare(
           `UPDATE committee_videos
            SET captions_source = 'house_vtt',
@@ -1320,7 +1344,12 @@ export async function scanHouseVideoCaptions(
         ).run(now, streamUrl, streamUrl, videoId);
       });
 
-      if (db.open) tx();
+      if (db.open) {
+        tx();
+        if (fullText.length > 0) {
+          syncHearingTranscriptFts(videoId);
+        }
+      }
       return { videoId, mentionsFound: mentions.length, scanned: true };
     } finally {
       inflightCaptionScans.delete(videoId);
@@ -1382,5 +1411,100 @@ export async function resolveAndScanBillHearings(billId: string): Promise<{
     hearingVideos: resolution.hearingVideos,
     syncedVideos,
     scannedVideoIds,
+  };
+}
+
+export interface SessionVideoCoverageRow {
+  session: string;
+  legislatureNum: number;
+  totalVideos: number;
+  houseVideos: number;
+  senateVideos: number;
+  transcribedVideos: number;
+  mentionCount: number;
+}
+
+export function getCommitteeVideoCoverage(): {
+  totalVideos: number;
+  totalTranscribed: number;
+  totalMentions: number;
+  distinctBillsMentioned: number;
+  bySession: SessionVideoCoverageRow[];
+} {
+  const totalVideos = (
+    db.prepare(`SELECT COUNT(*) AS c FROM committee_videos`).get() as { c: number }
+  ).c;
+  const totalTranscribed = (
+    db.prepare(`SELECT COUNT(*) AS c FROM committee_video_transcripts`).get() as { c: number }
+  ).c;
+  const totalMentions = (
+    db.prepare(`SELECT COUNT(*) AS c FROM committee_video_mentions`).get() as { c: number }
+  ).c;
+  const distinctBillsMentioned = (
+    db.prepare(`SELECT COUNT(DISTINCT bill_number) AS c FROM committee_video_mentions`).get() as {
+      c: number;
+    }
+  ).c;
+
+  const rows = db
+    .prepare(
+      `SELECT
+         v.session AS session,
+         v.legislature_num AS legislatureNum,
+         COUNT(*) AS totalVideos,
+         SUM(CASE WHEN v.chamber = 'House' THEN 1 ELSE 0 END) AS houseVideos,
+         SUM(CASE WHEN v.chamber = 'Senate' THEN 1 ELSE 0 END) AS senateVideos,
+         SUM(CASE WHEN t.video_id IS NOT NULL THEN 1 ELSE 0 END) AS transcribedVideos,
+         (SELECT COUNT(*) FROM committee_video_mentions m
+          JOIN committee_videos v2 ON v2.id = m.video_id
+          WHERE v2.session = v.session AND v2.legislature_num = v.legislature_num) AS mentionCount
+       FROM committee_videos v
+       LEFT JOIN committee_video_transcripts t ON t.video_id = v.id
+       GROUP BY v.legislature_num, v.session
+       ORDER BY v.legislature_num DESC, v.session DESC`
+    )
+    .all() as SessionVideoCoverageRow[];
+
+  return {
+    totalVideos,
+    totalTranscribed,
+    totalMentions,
+    distinctBillsMentioned,
+    bySession: rows,
+  };
+}
+
+export async function syncCommitteeVideosAllSessions(options?: {
+  force?: boolean;
+  sessions?: string[];
+}): Promise<{
+  sessionsProcessed: number;
+  totalSynced: number;
+  results: CommitteeVideoSyncResult[];
+}> {
+  const sessionCodes =
+    options?.sessions && options.sessions.length > 0
+      ? options.sessions
+      : (
+          db
+            .prepare(`SELECT code FROM sessions ORDER BY code DESC`)
+            .all() as Array<{ code: string }>
+        ).map((r) => r.code);
+
+  const results: CommitteeVideoSyncResult[] = [];
+  let totalSynced = 0;
+
+  for (const code of sessionCodes) {
+    const parsed = parseSessionParts(code);
+    if (!parsed || parsed.legNum < 80) continue; // Video archives begin ~80th-82nd Legislature
+    const res = await syncCommitteeVideosForSession(code, { force: Boolean(options?.force) });
+    results.push(res);
+    totalSynced += res.totalSynced;
+  }
+
+  return {
+    sessionsProcessed: results.length,
+    totalSynced,
+    results,
   };
 }

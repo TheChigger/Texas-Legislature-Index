@@ -800,6 +800,47 @@ billsRouter.post('/bills/:id/ai-brief', async (req, res) => {
     .slice(0, 1)
     .map((d) => `LBB Fiscal Note (${d.version_label}): ${d.excerpt || d.summary}`);
 
+  // Pull brief spoken hearing transcript excerpts if any transcribed hearing mentions this bill
+  const hearingExcerpts: string[] = [];
+  try {
+    const canonBill = row.bill_number.replace(/\s+/g, ' ').trim().toUpperCase();
+    const hearingRows = db
+      .prepare(
+        `SELECT v.chamber, v.committee_name, v.hearing_date, m.first_timestamp_sec, t.cues_json
+         FROM committee_video_mentions m
+         JOIN committee_videos v ON v.id = m.video_id
+         JOIN committee_video_transcripts t ON t.video_id = m.video_id
+         WHERE m.bill_number = ?
+         ORDER BY v.hearing_date DESC
+         LIMIT 2`
+      )
+      .all(canonBill) as Array<{
+      chamber: string;
+      committee_name: string;
+      hearing_date: string;
+      first_timestamp_sec: number;
+      cues_json: string;
+    }>;
+
+    for (const hr of hearingRows) {
+      const cues = JSON.parse(hr.cues_json || '[]') as Array<{ startSec: number; text: string }>;
+      const startIdx = cues.findIndex((c) => c.startSec >= Math.max(0, hr.first_timestamp_sec - 10));
+      const slice = (startIdx >= 0 ? cues.slice(startIdx, startIdx + 12) : cues.slice(0, 8))
+        .map((c) => c.text)
+        .join(' ')
+        .slice(0, 600);
+      if (slice) {
+        const mins = Math.floor(hr.first_timestamp_sec / 60);
+        const secs = hr.first_timestamp_sec % 60;
+        hearingExcerpts.push(
+          `Committee Hearing Excerpt (${hr.hearing_date} ${hr.chamber} ${hr.committee_name} ~${mins}:${String(secs).padStart(2, '0')}): ${slice}`
+        );
+      }
+    }
+  } catch {
+    // Non-fatal if transcript cues fail to parse
+  }
+
   try {
     const prompt = [
       `Summarize this Texas Legislature bill concisely in 3 bullet points (Policy Mechanism & Exact Proposed Changes, Fiscal/Committee Posture, Amendment Evolution).`,
@@ -811,6 +852,7 @@ billsRouter.post('/bills/:id/ai-brief', async (req, res) => {
       fiscalDetails,
       ...analysisDocs,
       ...fiscalDocs,
+      ...hearingExcerpts,
       `Bill Text:\n${billTextInput}`,
       amendments.length
         ? `Versions/Amendments: ${amendments.map((a) => `${a.version_label} (${a.disposition})`).join(' · ')}`

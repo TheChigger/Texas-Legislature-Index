@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { db } from './db.ts';
+import { db, syncHearingTranscriptFts } from './db.ts';
 import { extractBillMentionsFromCues } from './committeeVideos.ts';
 import type { Chamber, HearingTranscriptionJob, HearingTranscriptionStatus } from '../types.ts';
 
@@ -500,7 +500,10 @@ async function runTranscriptionJob(job: InternalTranscriptionJob): Promise<void>
       ).run(now, job.videoId);
     });
 
-    if (db.open) commitTx();
+    if (db.open) {
+      commitTx();
+      syncHearingTranscriptFts(job.videoId);
+    }
 
     job.mentionsFound = mentions.length;
     job.status = 'completed';
